@@ -97,45 +97,39 @@ static DATACLASS_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static DATACLASS_RESOLVER: OnceLock<Py<PyAny>> = OnceLock::new();
 
 #[inline(always)]
-unsafe fn decode_varint_ptr(cur: &mut *const u8, end: *const u8) -> Option<u64> {
-    // SAFETY: Caller guarantees `*cur <= end` within one allocation; every read checks `rem` before dereferencing.
-    unsafe {
-        let p = *cur;
-        if p >= end {
-            return None;
-        }
-        let b0 = *p;
-        if (b0 & 1) != 0 {
-            *cur = p.add(1);
-            return Some(u64::from(b0 >> 1));
-        }
-        let rem = (end as usize).wrapping_sub(p as usize);
-        if (b0 & 2) != 0 {
-            if rem < 2 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(p.cast::<u16>());
-            *cur = p.add(2);
-            return Some(u64::from(u16::from_le(raw) >> 2));
-        }
-        if (b0 & 4) != 0 {
-            if rem < 4 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(p.cast::<u32>());
-            *cur = p.add(4);
-            return Some(u64::from(u32::from_le(raw) >> 3));
-        }
-        if b0 == 0 {
-            if rem < 9 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(p.add(1).cast::<u64>());
-            *cur = p.add(9);
-            return Some(u64::from_le(raw));
-        }
-        None
+fn decode_varint_slice(tail: &[u8]) -> Option<(u64, usize)> {
+    let &b0 = tail.first()?;
+    if (b0 & 1) != 0 {
+        return Some((u64::from(b0 >> 1), 1));
     }
+    if (b0 & 2) != 0 {
+        let head2 = tail.first_chunk::<2>()?;
+        return Some((u64::from(u16::from_le_bytes(*head2) >> 2), 2));
+    }
+    if (b0 & 4) != 0 {
+        let head4 = tail.first_chunk::<4>()?;
+        return Some((u64::from(u32::from_le_bytes(*head4) >> 3), 4));
+    }
+    if b0 == 0 {
+        let rest8 = tail.get(1..)?.first_chunk::<8>()?;
+        return Some((u64::from_le_bytes(*rest8), 9));
+    }
+    None
+}
+
+#[inline(always)]
+unsafe fn decode_varint_ptr(cur: &mut *const u8, end: *const u8) -> Option<u64> {
+    let p = *cur;
+    if p >= end {
+        return None;
+    }
+    let rem = (end as usize).wrapping_sub(p as usize);
+    // SAFETY: Caller guarantees `*cur <= end` within one allocation.
+    let slice = unsafe { core::slice::from_raw_parts(p, rem) };
+    let (v, w) = decode_varint_slice(slice)?;
+    // SAFETY: `decode_varint_slice` guarantees `w <= rem`.
+    *cur = unsafe { p.add(w) };
+    Some(v)
 }
 
 #[inline(always)]
@@ -144,27 +138,22 @@ unsafe fn read_len_ptr(
     end: *const u8,
     min_len: usize,
 ) -> Option<(*const u8, usize)> {
-    // SAFETY: Caller guarantees `*cur <= end` within one allocation; length is checked against `end - start`.
-    unsafe {
-        let p = *cur;
-        if p >= end {
-            return None;
-        }
-        let b0 = *p;
-        let (len, start) = if (b0 & 1) != 0 {
-            (usize::from(b0 >> 1), p.add(1))
-        } else {
-            let mut q = p;
-            let len_u64 = decode_varint_ptr(&mut q, end)?;
-            let len = usize::try_from(len_u64).ok()?;
-            (len, q)
-        };
-        if len < min_len || len > (end as usize).wrapping_sub(start as usize) {
-            return None;
-        }
-        *cur = start.add(len);
-        Some((start, len))
+    let p = *cur;
+    if p >= end {
+        return None;
     }
+    let rem = (end as usize).wrapping_sub(p as usize);
+    // SAFETY: Caller guarantees `*cur <= end` within one allocation.
+    let slice = unsafe { core::slice::from_raw_parts(p, rem) };
+    let (len_u64, w) = decode_varint_slice(slice)?;
+    let len = usize::try_from(len_u64).ok()?;
+    let payload = slice.get(w..)?.get(..len)?;
+    if len < min_len {
+        return None;
+    }
+    // SAFETY: `w + len <= rem`.
+    *cur = unsafe { p.add(w + len) };
+    Some((payload.as_ptr(), len))
 }
 
 #[inline(always)]
@@ -473,40 +462,7 @@ unsafe fn fail_decref2_msg(
 
 #[inline(always)]
 fn decode_varint_fast(data: &[u8], pos: usize) -> Option<(u64, usize)> {
-    if pos >= data.len() {
-        return None;
-    }
-    let rem = data.len() - pos;
-    // SAFETY: `pos < data.len()` is checked above, and each multi-byte unaligned read checks `rem`.
-    unsafe {
-        let ptr = data.as_ptr().add(pos);
-        let b0 = *ptr;
-        if (b0 & 1) != 0 {
-            return Some((u64::from(b0 >> 1), 1));
-        }
-        if (b0 & 2) != 0 {
-            if rem < 2 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(ptr.cast::<u16>());
-            return Some((u64::from(u16::from_le(raw) >> 2), 2));
-        }
-        if (b0 & 4) != 0 {
-            if rem < 4 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(ptr.cast::<u32>());
-            return Some((u64::from(u32::from_le(raw) >> 3), 4));
-        }
-        if b0 == 0 {
-            if rem < 9 {
-                return None;
-            }
-            let raw = core::ptr::read_unaligned(ptr.add(1).cast::<u64>());
-            return Some((u64::from_le(raw), 9));
-        }
-        None
-    }
+    decode_varint_slice(data.get(pos..)?)
 }
 
 #[inline(always)]
@@ -515,18 +471,19 @@ fn read_len_slice_fast(
     pos: usize,
     min_len: usize,
 ) -> Result<(&[u8], usize), &'static str> {
-    let (len_u64, w) = decode_varint_fast(data, pos).ok_or("omnibuf: invalid length varint")?;
-    let start = pos + w;
+    let tail = data
+        .get(pos..)
+        .ok_or("omnibuf: unexpected EOF reading length-prefixed value")?;
+    let (len_u64, w) = decode_varint_slice(tail).ok_or("omnibuf: invalid length varint")?;
     let len = usize::try_from(len_u64).map_err(|_| "omnibuf: length overflow")?;
     if len < min_len {
         return Err("omnibuf: container length below minimum");
     }
-    let end = start.checked_add(len).ok_or("omnibuf: length overflow")?;
-    if end > data.len() {
-        return Err("omnibuf: unexpected EOF reading length-prefixed value");
-    }
-    // SAFETY: `start <= end <= data.len()` is verified directly above.
-    Ok((unsafe { data.get_unchecked(start..end) }, end))
+    let slice = tail
+        .get(w..)
+        .and_then(|rest| rest.get(..len))
+        .ok_or("omnibuf: unexpected EOF reading length-prefixed value")?;
+    Ok((slice, pos + w + len))
 }
 
 #[inline(always)]
