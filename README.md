@@ -1,6 +1,9 @@
 # omnibuf-py
 
+[![CI](https://github.com/omnibuf/omnibuf-py/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/omnibuf/omnibuf-py/actions/workflows/ci.yml?query=branch%3Amain)
 [![OmniBuf Spec: v1 DRAFT-1](https://img.shields.io/badge/OmniBuf%20Spec-v1%20DRAFT--1-FF4F18)](https://omnibuf.com/spec)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+[![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com/py)
 
 Python 3.11+ implementation of the [OmniBuf v1 DRAFT-1 wire specification](https://omnibuf.com/spec), backed by a compiled Rust PyO3 extension. Documentation and benchmarks live at [omnibuf.com/py](https://omnibuf.com/py).
 
