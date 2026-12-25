@@ -22,9 +22,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "omnibuf"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6718207ea3fdad9d9d2f0c46790273be465b04bfab58481d2f7ea793fd501781"
+checksum = "807292d14304e8b7e041676868097868870766d118772e18e42f4a9f1db5431b"
 dependencies = [
  "itoa",
  "ryu",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "omnibuf-py-ext"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "itoa",
  "omnibuf",
