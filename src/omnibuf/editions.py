@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -119,6 +120,112 @@ def is_zero_default_str(
     return False
 
 
+def unescape_proto_bytes(raw: str) -> bytes:
+    """Decode a Protobuf C-escaped bytes default_value string into raw bytes."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            raise ValueError(f"omnibuf: trailing backslash in bytes default {raw!r}")
+        esc = raw[i]
+        i += 1
+        if esc == "a":
+            out.append(0x07)
+        elif esc == "b":
+            out.append(0x08)
+        elif esc == "f":
+            out.append(0x0C)
+        elif esc == "n":
+            out.append(0x0A)
+        elif esc == "r":
+            out.append(0x0D)
+        elif esc == "t":
+            out.append(0x09)
+        elif esc == "v":
+            out.append(0x0B)
+        elif esc == "\\":
+            out.append(0x5C)
+        elif esc == "'":
+            out.append(0x27)
+        elif esc == '"':
+            out.append(0x22)
+        elif esc == "?":
+            out.append(0x3F)
+        elif "0" <= esc <= "7":
+            val = ord(esc) - ord("0")
+            for _ in range(2):
+                if i < n and "0" <= raw[i] <= "7":
+                    val = (val << 3) | (ord(raw[i]) - ord("0"))
+                    i += 1
+                else:
+                    break
+            if val > 0xFF:
+                raise ValueError(f"omnibuf: octal escape out of range in bytes default {raw!r}")
+            out.append(val)
+        elif esc in ("x", "X"):
+            hex_start = i
+            while i < n and (i - hex_start) < 2 and raw[i] in "0123456789abcdefABCDEF":
+                i += 1
+            if i == hex_start:
+                raise ValueError(f"omnibuf: invalid hex escape in bytes default {raw!r}")
+            out.append(int(raw[hex_start:i], 16))
+        elif esc == "u":
+            if i + 4 > n:
+                raise ValueError(f"omnibuf: truncated \\u escape in bytes default {raw!r}")
+            cp = int(raw[i : i + 4], 16)
+            i += 4
+            out.extend(chr(cp).encode("utf-8"))
+        elif esc == "U":
+            if i + 8 > n:
+                raise ValueError(f"omnibuf: truncated \\U escape in bytes default {raw!r}")
+            cp = int(raw[i : i + 8], 16)
+            i += 8
+            out.extend(chr(cp).encode("utf-8"))
+        else:
+            raise ValueError(f"omnibuf: invalid escape \\{esc} in bytes default {raw!r}")
+    return bytes(out)
+
+
+def parse_default_value(
+    field_type: int,
+    raw: str,
+    enum_values: dict[str, int] | None = None,
+) -> Any:
+    """Parse a FileDescriptorProto default_value string into its typed Python default."""
+    if field_type in _INT_FIELD_TYPES:
+        return int(raw, 0)
+    if field_type == _TYPE_FLOAT:
+        fv = float(raw)
+        try:
+            return float(struct.unpack("<f", struct.pack("<f", fv))[0])
+        except OverflowError:
+            return math.copysign(float("inf"), fv)
+    if field_type == _TYPE_DOUBLE:
+        return float(raw)
+    if field_type == _TYPE_BOOL:
+        if raw == "true":
+            return True
+        if raw == "false":
+            return False
+        raise ValueError(f"omnibuf: invalid bool default {raw!r}")
+    if field_type == _TYPE_STRING:
+        return raw
+    if field_type == _TYPE_BYTES:
+        return unescape_proto_bytes(raw)
+    if field_type == _TYPE_ENUM:
+        if enum_values is not None and raw in enum_values:
+            return enum_values[raw]
+        return int(raw, 0)
+    raise ValueError(f"omnibuf: unsupported default_value field type {field_type}")
+
+
 def _norm_type_name(name: str) -> str:
     if not name:
         return ""
@@ -129,14 +236,15 @@ def _is_editions_fdp(source: FileDescriptorProto) -> bool:
     return source.syntax == "editions" or int(source.edition) >= EDITION_2023
 
 
-def _collect_enum_metadata(
+def collect_enum_metadata(
     sources: Sequence[FileDescriptorProto],
-) -> tuple[dict[str, bool], dict[str, dict[str, int]]]:
-    """Collect open/closed status and value numbers for every enum across all files."""
+) -> tuple[dict[str, bool], dict[str, dict[str, int]], dict[str, int]]:
+    """Collect open/closed status, value numbers, and first enumerator for every enum."""
     from google.protobuf.descriptor_pb2 import FeatureSet as _FeatureSet
 
     enum_closed: dict[str, bool] = {}
     enum_values: dict[str, dict[str, int]] = {}
+    enum_first: dict[str, int] = {}
 
     def record_enum(
         edp: EnumDescriptorProto,
@@ -159,6 +267,7 @@ def _collect_enum_metadata(
             closed = False
         enum_closed[full_name] = closed
         enum_values[full_name] = {ev.name: int(ev.number) for ev in edp.value}
+        enum_first[full_name] = int(edp.value[0].number) if edp.value else 0
 
     def walk_msg(
         mdp: DescriptorProto,
@@ -225,12 +334,11 @@ def _collect_enum_metadata(
                 parent_features=base_features,
             )
 
-    return enum_closed, enum_values
+    return enum_closed, enum_values, enum_first
 
 
 def _resolve_single_edition_file(
     source: FileDescriptorProto,
-    enum_closed: dict[str, bool],
     enum_values: dict[str, dict[str, int]],
     *,
     strict: bool,
@@ -269,16 +377,6 @@ def _resolve_single_edition_file(
                     f"omnibuf: editions file extensions are not supported in {file.name} ({ext.name})"
                 )
 
-    def check_enums(enums: Sequence[EnumDescriptorProto], parent: FeatureSet) -> None:
-        if not strict:
-            return
-        for enum in enums:
-            features = _FeatureSet()
-            features.CopyFrom(parent)
-            features.MergeFrom(enum.options.features)
-            if features.enum_type != _FeatureSet.OPEN:
-                raise ValueError(f"omnibuf: editions CLOSED enums are not supported ({enum.name})")
-
     def visit(
         msg: DescriptorProto,
         parent: FeatureSet,
@@ -300,8 +398,6 @@ def _resolve_single_edition_file(
                     raise ValueError(
                         f"omnibuf: editions extensions are not supported on {msg.name} ({ext.name})"
                     )
-
-        check_enums(msg.enum_type, features)
 
         nested_map_entries: set[str] = {
             f"{msg_full}.{nested.name}" for nested in msg.nested_type if nested.options.map_entry
@@ -330,24 +426,13 @@ def _resolve_single_edition_file(
                     raise ValueError(
                         f"omnibuf: editions UTF-8 NONE is not supported ({msg.name}.{field.name})"
                     )
-                if field.type == _FieldDescriptorProto.TYPE_ENUM:
-                    norm_enum = _norm_type_name(field.type_name)
-                    if enum_closed.get(norm_enum, False):
-                        raise ValueError(
-                            f"omnibuf: editions CLOSED enums are not supported "
-                            f"({msg.name}.{field.name} -> {field.type_name})"
-                        )
                 if field.HasField("default_value"):
                     ev_map = (
                         enum_values.get(_norm_type_name(field.type_name))
                         if field.type == _FieldDescriptorProto.TYPE_ENUM
                         else None
                     )
-                    if not is_zero_default_str(int(field.type), field.default_value, ev_map):
-                        raise ValueError(
-                            f"omnibuf: editions custom non-zero default value is not supported "
-                            f"({msg.name}.{field.name} = {field.default_value!r})"
-                        )
+                    parse_default_value(int(field.type), field.default_value, ev_map)
 
             if field.type == _FieldDescriptorProto.TYPE_MESSAGE:
                 norm_msg = _norm_type_name(field.type_name)
@@ -370,7 +455,6 @@ def _resolve_single_edition_file(
 
     pkg = file.package
     root_prefix = f".{pkg}" if pkg else ""
-    check_enums(file.enum_type, base)
     for msg in file.message_type:
         visit(msg, base, root_prefix)
     file.syntax = "proto3"
@@ -382,12 +466,12 @@ def resolve_edition_files(
     target_files: Collection[str] | None = None,
 ) -> list[FileDescriptorProto]:
     """Validate and resolve Editions 2023/2024/2026 descriptors with cross-file enum resolution."""
-    enum_closed, enum_values = _collect_enum_metadata(sources)
+    _, enum_values, _ = collect_enum_metadata(sources)
     target_set = set(target_files) if target_files is not None else None
     out: list[FileDescriptorProto] = []
     for src in sources:
         strict = target_set is None or src.name in target_set
-        out.append(_resolve_single_edition_file(src, enum_closed, enum_values, strict=strict))
+        out.append(_resolve_single_edition_file(src, enum_values, strict=strict))
     return out
 
 
@@ -402,9 +486,12 @@ __all__ = [
     "EDITION_2024",
     "EDITION_2026",
     "SUPPORTED_EDITIONS",
+    "collect_enum_metadata",
     "is_descriptor_options_extendee",
     "is_zero_default_str",
     "is_zero_typed_default",
+    "parse_default_value",
     "resolve_edition_file",
     "resolve_edition_files",
+    "unescape_proto_bytes",
 ]

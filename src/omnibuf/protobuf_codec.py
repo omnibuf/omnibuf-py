@@ -18,7 +18,6 @@ from .editions import (
     EDITION_2023,
     SUPPORTED_EDITIONS,
     is_descriptor_options_extendee,
-    is_zero_typed_default,
 )
 from .field0 import SchemaMeta, encode_field0_schema_meta, merge_schema_meta
 from .wire import (
@@ -514,17 +513,6 @@ def _pbpy_find_map_entry_proto(desc: pbpy.DescMessage, fd: pbpy.DescField) -> An
     return None
 
 
-def _pbpy_check_nested_closed_enums(
-    msgs: Any,
-    err_cls: type[Exception],
-) -> None:
-    for nested in msgs:
-        for ed in getattr(nested, "nested_enums", ()):
-            if not ed.open:
-                raise err_cls(f"omnibuf: editions CLOSED enums are not supported ({ed.type_name})")
-        _pbpy_check_nested_closed_enums(getattr(nested, "nested_messages", ()), err_cls)
-
-
 def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyMsgPlan:
     key = desc.type_name
     cached = _PBPY_PLAN_CACHE.get(key)
@@ -561,17 +549,6 @@ def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyM
                     raise err_cls(
                         f"omnibuf: editions file extensions are not supported in {file_desc.name} ({ext.name})"
                     )
-            for ed in getattr(file_desc, "enums", ()):
-                if not ed.open:
-                    raise err_cls(
-                        f"omnibuf: editions CLOSED enums are not supported ({ed.type_name})"
-                    )
-            for ed in getattr(desc, "nested_enums", ()):
-                if not ed.open:
-                    raise err_cls(
-                        f"omnibuf: editions CLOSED enums are not supported ({ed.type_name})"
-                    )
-            _pbpy_check_nested_closed_enums(getattr(desc, "nested_messages", ()), err_cls)
 
         msg_utf8 = _pbpy_msg_utf8_validation(desc) if is_editions else 2
 
@@ -599,14 +576,6 @@ def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyM
                     raise err_cls(
                         f"omnibuf: Proto2 group field {desc.type_name}.{fd.name} is not supported"
                     )
-
-                if is_editions and fd.proto.has_field("default_value"):
-                    def_val = getattr(fval, "default_value", None)
-                    if not is_zero_typed_default(def_val):
-                        raise err_cls(
-                            f"omnibuf: editions custom non-zero default value is not supported "
-                            f"({desc.type_name}.{fd.name} = {def_val!r})"
-                        )
 
                 if isinstance(fval, pbpy.DescFieldValueScalar):
                     if (
@@ -645,11 +614,6 @@ def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyM
                             oneof_attr=oneof_attr,
                         )
                 elif isinstance(fval, pbpy.DescFieldValueEnum):
-                    if is_editions and not fval.enum.open:
-                        raise err_cls(
-                            f"omnibuf: editions CLOSED enums are not supported "
-                            f"({desc.type_name}.{fd.name} -> {fval.enum.type_name})"
-                        )
                     fp = _PbpyFieldPlan(
                         index=len(compiled),
                         field_num=fnum,
@@ -697,11 +661,6 @@ def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyM
                             sub_cls=elem.type,
                         )
                     elif isinstance(elem, pbpy.DescEnum):
-                        if is_editions and not elem.open:
-                            raise err_cls(
-                                f"omnibuf: editions CLOSED enums are not supported "
-                                f"({desc.type_name}.{fd.name} -> {elem.type_name})"
-                            )
                         fp = _PbpyFieldPlan(
                             index=len(compiled),
                             field_num=fnum,
@@ -790,11 +749,6 @@ def _get_pbpy_plan(desc: pbpy.DescMessage, *, for_encode: bool = True) -> _PbpyM
                             sub_cls=v_elem.type,
                         )
                     elif isinstance(v_elem, pbpy.DescEnum):
-                        if is_editions and not v_elem.open:
-                            raise err_cls(
-                                f"omnibuf: editions CLOSED enums are not supported "
-                                f"({desc.type_name}.{fd.name} -> {v_elem.type_name})"
-                            )
                         fp = _PbpyFieldPlan(
                             index=len(compiled),
                             field_num=fnum,
@@ -924,14 +878,6 @@ def _gpb_field_utf8_validation(fd: Any) -> int:
     return utf8
 
 
-def _gpb_check_nested_closed_enums(msgs: Any, err_cls: type[Exception]) -> None:
-    for nested in msgs:
-        for ed in getattr(nested, "enum_types", ()):
-            if getattr(ed, "is_closed", False):
-                raise err_cls(f"omnibuf: editions CLOSED enums are not supported ({ed.full_name})")
-        _gpb_check_nested_closed_enums(getattr(nested, "nested_types", ()), err_cls)
-
-
 def _check_gpb_descriptor_supported(
     desc: Any,
     *,
@@ -967,13 +913,6 @@ def _check_gpb_descriptor_supported(
                 raise err_cls(
                     f"omnibuf: editions file extensions are not supported in {file_name} ({ext.name})"
                 )
-        for ed in getattr(desc.file, "enum_types_by_name", {}).values():
-            if getattr(ed, "is_closed", False):
-                raise err_cls(f"omnibuf: editions CLOSED enums are not supported ({ed.full_name})")
-        for ed in getattr(desc, "enum_types", ()):
-            if getattr(ed, "is_closed", False):
-                raise err_cls(f"omnibuf: editions CLOSED enums are not supported ({ed.full_name})")
-        _gpb_check_nested_closed_enums(getattr(desc, "nested_types", ()), err_cls)
 
     next_visiting = set(visiting) if visiting is not None else set()
     next_visiting.add(desc)
@@ -989,21 +928,9 @@ def _check_gpb_descriptor_supported(
                 raise err_cls(
                     f"omnibuf: editions LEGACY_REQUIRED is not supported ({desc.full_name}.{fd.name})"
                 )
-            if fd.enum_type is not None and getattr(fd.enum_type, "is_closed", False):
-                raise err_cls(
-                    f"omnibuf: editions CLOSED enums are not supported "
-                    f"({desc.full_name}.{fd.name} -> {fd.enum_type.full_name})"
-                )
             if fd.type == _GPB_TYPE_STRING and _gpb_field_utf8_validation(fd) != 2:
                 raise err_cls(
                     f"omnibuf: editions UTF-8 NONE is not supported ({desc.full_name}.{fd.name})"
-                )
-            if getattr(fd, "has_default_value", False) and not is_zero_typed_default(
-                fd.default_value
-            ):
-                raise err_cls(
-                    f"omnibuf: editions custom non-zero default value is not supported "
-                    f"({desc.full_name}.{fd.name} = {fd.default_value!r})"
                 )
             if _is_gpb_map_field(fd):
                 assert fd.message_type is not None
@@ -1016,11 +943,6 @@ def _check_gpb_descriptor_supported(
                 if v_fd.type == _GPB_TYPE_STRING and _gpb_field_utf8_validation(v_fd) != 2:
                     raise err_cls(
                         f"omnibuf: editions UTF-8 NONE is not supported ({desc.full_name}.{fd.name}.value)"
-                    )
-                if v_fd.enum_type is not None and getattr(v_fd.enum_type, "is_closed", False):
-                    raise err_cls(
-                        f"omnibuf: editions CLOSED enums are not supported "
-                        f"({desc.full_name}.{fd.name}.value -> {v_fd.enum_type.full_name})"
                     )
                 if v_fd.type == _GPB_TYPE_GROUP:
                     raise err_cls(
@@ -1223,6 +1145,13 @@ def _consume_budget(budget: list[int], count: int) -> None:
     budget[0] -= count
 
 
+def _is_gpb_unknown_closed_enum(fd: Any, val: Any) -> bool:
+    enum_type = getattr(fd, "enum_type", None)
+    if enum_type is None or not getattr(enum_type, "is_closed", False):
+        return False
+    return val not in enum_type.values_by_number
+
+
 def _decode_gpb_msg(
     data: memoryview,
     dst: Any,
@@ -1296,6 +1225,8 @@ def _decode_gpb_msg(
                     _decode_gpb_msg(v_mv, sub_entry, depth + 2, False, budget)
                 else:
                     v_val, p = _read_proto_scalar(map_mv, p, map_end, v_kind)
+                    if _is_gpb_unknown_closed_enum(v_fd, v_val):
+                        continue
                     mp[k_val] = v_val
             if p != map_end:
                 raise OmniBufDecodeError(f"omnibuf: trailing map bytes on field {fd.name}")
@@ -1326,6 +1257,8 @@ def _decode_gpb_msg(
                     _decode_gpb_msg(e_mv, elem_msg, depth + 2, False, budget)
                 else:
                     item, p = _read_proto_scalar(arr_mv, p, arr_end, e_kind)
+                    if _is_gpb_unknown_closed_enum(fd, item):
+                        continue
                     rep.append(item)
             if p != arr_end:
                 raise OmniBufDecodeError(f"omnibuf: trailing array bytes on field {fd.name}")
@@ -1359,13 +1292,15 @@ def _decode_gpb_msg(
             if wt != exp_wt:
                 pos = validate_value(data, pos, wt, depth, MAX_NESTING_DEPTH, n, check_utf8=True)
                 continue
+            val, pos = _read_proto_scalar(data, pos, n, s_kind)
+            if _is_gpb_unknown_closed_enum(fd, val):
+                continue
             containing_oo = getattr(fd, "containing_oneof", None)
             if containing_oo is not None:
                 for sib in containing_oo.fields:
                     if sib.number != fnum:
                         seen.discard(sib.number)
             seen.add(fnum)
-            val, pos = _read_proto_scalar(data, pos, n, s_kind)
             setattr(dst, fd.name, val)
 
 

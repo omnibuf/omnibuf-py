@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import keyword
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -22,7 +23,10 @@ except ImportError as exc:
 from .editions import (
     EDITION_2023,
     EDITION_2026,
+    collect_enum_metadata,
     is_descriptor_options_extendee,
+    is_zero_typed_default,
+    parse_default_value,
     resolve_edition_files,
 )
 from .field0 import SchemaMeta, encode_field0_schema_meta
@@ -196,6 +200,46 @@ class _ResolvedField:
     map_val_type: int = 0
     sub_msg_full: str = ""
     sub_msg_py: str = ""
+    default_py_expr: str = ""
+    has_nonzero_default: bool = False
+
+
+def _norm_proto_type_name(name: str) -> str:
+    if not name:
+        return ""
+    return name if name.startswith(".") else f".{name}"
+
+
+def _format_default_expr(val: Any) -> str:
+    if isinstance(val, bool):
+        return "True" if val else "False"
+    if isinstance(val, int):
+        return repr(val)
+    if isinstance(val, float):
+        if math.isnan(val):
+            return 'float("nan")'
+        if math.isinf(val):
+            return 'float("inf")' if val > 0 else 'float("-inf")'
+        if val == 0.0 and math.copysign(1.0, val) < 0.0:
+            return "-0.0"
+        return repr(val)
+    if isinstance(val, str):
+        return repr(val)
+    if isinstance(val, bytes):
+        return repr(val)
+    return repr(val)
+
+
+def _canonical_zero_value(proto_type: int) -> Any:
+    if proto_type == FieldDescriptorProto.TYPE_BOOL:
+        return False
+    if proto_type in (FieldDescriptorProto.TYPE_FLOAT, FieldDescriptorProto.TYPE_DOUBLE):
+        return 0.0
+    if proto_type == FieldDescriptorProto.TYPE_STRING:
+        return ""
+    if proto_type == FieldDescriptorProto.TYPE_BYTES:
+        return b""
+    return 0
 
 
 class _Registry:
@@ -512,19 +556,42 @@ def _emit_opaque_methods(
                 f"    def has_{attr}(self) -> bool:",
                 f"        return self._has_field({has_arg})",
                 "",
-                f"    def get_{attr}(self) -> {opt_tp}:",
-                f"        return self._get_opt_{s_kind}({opt_args})",
-                "",
             ]
         )
-        if s_kind == "bytes":
+        if rf.has_nonzero_default:
             lines.extend(
                 [
-                    f"    def get_{attr}_view(self) -> memoryview | None:",
-                    f"        return self._get_opt_bytes_view({opt_args})",
+                    f"    def get_{attr}(self) -> {s_py}:",
+                    f"        _v = self._get_opt_{s_kind}({opt_args})",
+                    f"        return {rf.default_py_expr} if _v is None else _v",
                     "",
                 ]
             )
+            if s_kind == "bytes":
+                lines.extend(
+                    [
+                        f"    def get_{attr}_view(self) -> memoryview:",
+                        f"        _v = self._get_opt_bytes_view({opt_args})",
+                        f"        return memoryview({rf.default_py_expr}) if _v is None else _v",
+                        "",
+                    ]
+                )
+        else:
+            lines.extend(
+                [
+                    f"    def get_{attr}(self) -> {opt_tp}:",
+                    f"        return self._get_opt_{s_kind}({opt_args})",
+                    "",
+                ]
+            )
+            if s_kind == "bytes":
+                lines.extend(
+                    [
+                        f"    def get_{attr}_view(self) -> memoryview | None:",
+                        f"        return self._get_opt_bytes_view({opt_args})",
+                        "",
+                    ]
+                )
         lines.extend(
             [
                 f"    def set_{attr}(self, val: {opt_tp}) -> None:",
@@ -563,6 +630,9 @@ def _generate_file(
     fdp: FileDescriptorProto,
     reg: _Registry,
     suffix: str,
+    enum_closed: dict[str, bool],
+    enum_values: dict[str, dict[str, int]],
+    enum_first: dict[str, int],
 ) -> tuple[str, str]:
     for ext in fdp.extension:
         if not is_descriptor_options_extendee(ext.extendee):
@@ -670,6 +740,25 @@ def _generate_file(
                 )
                 sub_full = fd.type_name if is_msg else ""
                 sub_py = _ref_msg_symbol(sub_full) if sub_full else ""
+                default_py_expr = ""
+                has_nonzero_default = False
+                if not rep and not is_msg:
+                    if fd.HasField("default_value"):
+                        ev_map = (
+                            enum_values.get(_norm_proto_type_name(fd.type_name))
+                            if fd.type == FieldDescriptorProto.TYPE_ENUM
+                            else None
+                        )
+                        eff_default = parse_default_value(int(fd.type), fd.default_value, ev_map)
+                    elif fd.type == FieldDescriptorProto.TYPE_ENUM:
+                        norm_enum = _norm_proto_type_name(fd.type_name)
+                        eff_default = (
+                            enum_first.get(norm_enum, 0) if enum_closed.get(norm_enum, False) else 0
+                        )
+                    else:
+                        eff_default = _canonical_zero_value(int(fd.type))
+                    default_py_expr = _format_default_expr(eff_default)
+                    has_nonzero_default = explicit and not is_zero_typed_default(eff_default)
                 rf_obj = _ResolvedField(
                     number=num,
                     proto_name=fd.name,
@@ -681,6 +770,8 @@ def _generate_file(
                     real_oneof=oneof_proto_name,
                     sub_msg_full=sub_full,
                     sub_msg_py=sub_py,
+                    default_py_expr=default_py_expr,
+                    has_nonzero_default=has_nonzero_default,
                 )
                 resolved.append(rf_obj)
                 if is_real_oneof:
@@ -775,6 +866,40 @@ def _generate_file(
                 lines.append(f"        if self.{member.attr_name} is not None:")
                 lines.append(f"            return {member.proto_name!r}")
             lines.append("        return None")
+
+        reserved_methods: set[str] = (
+            {rf.attr_name for rf in m_spec.fields}
+            | {f"which_{grp.safe_name}" for grp in m_spec.oneofs}
+            | set(_RESERVED_MSG_ATTRS)
+        )
+        for rf in m_spec.fields:
+            if (
+                rf.explicit_presence
+                and not rf.is_map
+                and not rf.repeated
+                and rf.proto_type != FieldDescriptorProto.TYPE_MESSAGE
+            ):
+                _, _, s_py, _ = _PROTO_SCALAR_INFO[rf.proto_type]
+                has_name = f"has_{rf.attr_name}"
+                get_name = f"get_{rf.attr_name}"
+                if has_name not in reserved_methods:
+                    reserved_methods.add(has_name)
+                    lines.extend(
+                        [
+                            "",
+                            f"    def {has_name}(self) -> bool:",
+                            f"        return self.{rf.attr_name} is not None",
+                        ]
+                    )
+                if get_name not in reserved_methods:
+                    reserved_methods.add(get_name)
+                    lines.extend(
+                        [
+                            "",
+                            f"    def {get_name}(self) -> {s_py}:",
+                            f"        return {rf.default_py_expr} if self.{rf.attr_name} is None else self.{rf.attr_name}",
+                        ]
+                    )
 
         lines.extend(
             [
@@ -893,13 +1018,22 @@ def generate_code(req: plugin_pb2.CodeGeneratorRequest) -> plugin_pb2.CodeGenera
                     suffix = re.sub(r"\.py$", "", v.strip())
 
     try:
+        raw_files = list(req.proto_file)
+        enum_closed, enum_values, enum_first = collect_enum_metadata(raw_files)
         target_set = set(req.file_to_generate)
-        all_files = resolve_edition_files(list(req.proto_file), target_set or None)
+        all_files = resolve_edition_files(raw_files, target_set or None)
         reg = _Registry(all_files)
         for fdp in all_files:
             if fdp.name not in target_set:
                 continue
-            out_name, content = _generate_file(fdp, reg, suffix)
+            out_name, content = _generate_file(
+                fdp,
+                reg,
+                suffix,
+                enum_closed,
+                enum_values,
+                enum_first,
+            )
             f_out = resp.file.add()
             f_out.name = out_name
             f_out.content = content

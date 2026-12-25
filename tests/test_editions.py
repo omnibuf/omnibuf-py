@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import shutil
+import struct
 import subprocess
 import sys
 import types
@@ -17,12 +19,22 @@ from google.protobuf.compiler import plugin_pb2
 
 import omnibuf
 from omnibuf import OmniBufDecodeError, OmniBufEncodeError, decode_blind
-from omnibuf.editions import EDITION_2023, EDITION_2024, EDITION_2026
+from omnibuf.editions import (
+    EDITION_2023,
+    EDITION_2024,
+    EDITION_2026,
+    parse_default_value,
+    unescape_proto_bytes,
+)
 from omnibuf.plugin import generate_code
 from omnibuf.protobuf_codec import marshal_proto, unmarshal_proto
 
 _PROTOC = shutil.which("protoc")
-_PROTOC_GEN_PY = Path(sys.executable).resolve().parent / "protoc-gen-py"
+_PROTOC_GEN_PY = Path(sys.executable).parent / "protoc-gen-py"
+if not _PROTOC_GEN_PY.is_file():
+    _which_pbpy = shutil.which("protoc-gen-py")
+    if _which_pbpy is not None:
+        _PROTOC_GEN_PY = Path(_which_pbpy)
 
 
 def _require_protoc() -> str:
@@ -111,12 +123,16 @@ def _compile_protos(
         sys.path.remove(str(gpb_dir))
 
     if with_pbpy and _PROTOC_GEN_PY.is_file():
+        pkg_name = f"_ed_pbpy_{tag}"
+        pkg_mod = types.ModuleType(pkg_name)
+        pkg_mod.__path__ = [str(pbpy_dir)]
+        sys.modules[pkg_name] = pkg_mod
         sys.path.insert(0, str(pbpy_dir))
         try:
             for rel in targets:
-                stem = rel.removesuffix(".proto").replace("/", "_")
+                stem = rel.removesuffix(".proto").replace("/", ".")
                 pb_path = pbpy_dir / f"{rel.removesuffix('.proto')}_pb.py"
-                pbpy_mods[rel] = _load_py_module(pb_path, f"_ed_{tag}_{stem}_pb")
+                pbpy_mods[rel] = _load_py_module(pb_path, f"{pkg_name}.{stem}_pb")
         finally:
             sys.path.remove(str(pbpy_dir))
 
@@ -864,87 +880,6 @@ def _assert_rejected_everywhere(
     ("case_name", "files", "target", "msg_name", "err_substr"),
     [
         (
-            "declared_closed_enum",
-            {
-                "closed_decl.proto": """edition = "2026";
-package neg1;
-export enum ClosedMode {
-  option features.enum_type = CLOSED;
-  CLOSED_MODE_UNSPECIFIED = 0;
-  CLOSED_MODE_ON = 1;
-}
-export message Holder {
-  int32 x = 1;
-}
-"""
-            },
-            "closed_decl.proto",
-            "Holder",
-            "closed",
-        ),
-        (
-            "nested_closed_enum",
-            {
-                "closed_nested.proto": """edition = "2026";
-package neg2;
-export message Holder {
-  enum InnerClosed {
-    option features.enum_type = CLOSED;
-    INNER_CLOSED_UNSPECIFIED = 0;
-  }
-  int32 x = 1;
-}
-"""
-            },
-            "closed_nested.proto",
-            "Holder",
-            "closed",
-        ),
-        (
-            "cross_file_proto2_closed_enum",
-            {
-                "legacy_enum.proto": """syntax = "proto2";
-package leg;
-enum LegacyClosed {
-  LEGACY_CLOSED_ZERO = 0;
-  LEGACY_CLOSED_ONE = 1;
-}
-""",
-                "use_legacy.proto": """edition = "2026";
-package neg3;
-import "legacy_enum.proto";
-export message Holder {
-  leg.LegacyClosed mode = 1;
-}
-""",
-            },
-            "use_legacy.proto",
-            "Holder",
-            "closed",
-        ),
-        (
-            "cross_file_editions_closed_enum_map",
-            {
-                "dep_closed.proto": """edition = "2024";
-package depc;
-export enum DepClosed {
-  option features.enum_type = CLOSED;
-  DEP_CLOSED_UNSPECIFIED = 0;
-}
-""",
-                "use_dep_closed.proto": """edition = "2026";
-package neg4;
-import "dep_closed.proto";
-export message Holder {
-  map<string, depc.DepClosed> modes = 1;
-}
-""",
-            },
-            "use_dep_closed.proto",
-            "Holder",
-            "closed",
-        ),
-        (
             "legacy_required",
             {
                 "req.proto": """edition = "2026";
@@ -1014,94 +949,6 @@ export message Holder {
             "utf8_mv.proto",
             "Holder",
             "utf-8",
-        ),
-        (
-            "nonzero_default_int",
-            {
-                "def_i.proto": """edition = "2026";
-package neg10;
-export message Holder {
-  int32 x = 1 [default = 42];
-}
-"""
-            },
-            "def_i.proto",
-            "Holder",
-            "default",
-        ),
-        (
-            "nonzero_default_neg_zero_float",
-            {
-                "def_f.proto": """edition = "2026";
-package neg11;
-export message Holder {
-  float x = 1 [default = -0.0];
-}
-"""
-            },
-            "def_f.proto",
-            "Holder",
-            "default",
-        ),
-        (
-            "nonzero_default_bool",
-            {
-                "def_b.proto": """edition = "2026";
-package neg12;
-export message Holder {
-  bool x = 1 [default = true];
-}
-"""
-            },
-            "def_b.proto",
-            "Holder",
-            "default",
-        ),
-        (
-            "nonzero_default_string",
-            {
-                "def_s.proto": """edition = "2026";
-package neg13;
-export message Holder {
-  string x = 1 [default = "abc"];
-}
-"""
-            },
-            "def_s.proto",
-            "Holder",
-            "default",
-        ),
-        (
-            "nonzero_default_bytes",
-            {
-                "def_by.proto": """edition = "2026";
-package neg14;
-export message Holder {
-  bytes x = 1 [default = "\\000"];
-}
-"""
-            },
-            "def_by.proto",
-            "Holder",
-            "default",
-        ),
-        (
-            "nonzero_default_enum",
-            {
-                "def_e.proto": """edition = "2026";
-package neg15;
-export enum Mode {
-  MODE_UNSPECIFIED = 0;
-  MODE_FAST = 1;
-}
-export message Holder {
-  Mode m = 1 [default = MODE_FAST];
-}
-"""
-            },
-            "def_e.proto",
-            "Holder",
-            "default",
         ),
         (
             "message_extension_range",
@@ -1295,3 +1142,609 @@ def test_generated_conformance_editions_modules_cross_tier_equivalence(year: str
     assert dec_pb2.HasField("delimited_child") and dec_pb2.delimited_child.id == 2
     assert dec_pb2.WhichOneof("choice") == "choice_child"
     assert dec_pb2.choice_child.id == 3
+
+
+def _f32_bits(val: float) -> int:
+    return int(struct.unpack("<I", struct.pack("<f", val))[0])
+
+
+def _f64_bits(val: float) -> int:
+    return int(struct.unpack("<Q", struct.pack("<d", val))[0])
+
+
+@pytest.mark.parametrize("edition_str", ["2023", "2024", "2026"])
+def test_editions_closed_enums_all_contexts(tmp_path: Path, edition_str: str) -> None:
+    """CLOSED enums (local, nested, imported Editions/proto2, singular, oneof, repeated, map) work across tiers."""
+    export_kw = "export " if edition_str in ("2024", "2026") else ""
+    leg_name = f"legacy_p2_{edition_str}.proto"
+    dep_name = f"dep_ed_{edition_str}.proto"
+    main_name = f"main_closed_{edition_str}.proto"
+    files = {
+        leg_name: f"""syntax = "proto2";
+package legp2{edition_str};
+enum LegacyColor {{
+  LEGACY_COLOR_RED = 3;
+  LEGACY_COLOR_BLUE = 4;
+}}
+""",
+        dep_name: f"""edition = "2024";
+package deped{edition_str};
+option features.enum_type = CLOSED;
+
+export enum DepClosedNonZero {{
+  DEP_CLOSED_NON_ZERO_FIRST = 7;
+  DEP_CLOSED_NON_ZERO_SECOND = 8;
+}}
+
+export enum DepClosedMap {{
+  DEP_CLOSED_MAP_UNSPECIFIED = 0;
+  DEP_CLOSED_MAP_ACTIVE = 1;
+}}
+""",
+        main_name: f"""edition = "{edition_str}";
+package cl{edition_str};
+
+import "{leg_name}";
+import "{dep_name}";
+
+{export_kw}enum LocalClosed {{
+  option features.enum_type = CLOSED;
+  LOCAL_CLOSED_FIRST = 5;
+  LOCAL_CLOSED_SECOND = 10;
+  LOCAL_CLOSED_ZERO = 0;
+}}
+
+{export_kw}message Holder {{
+  enum NestedClosed {{
+    option features.enum_type = CLOSED;
+    NESTED_CLOSED_ALPHA = 11;
+    NESTED_CLOSED_BETA = 12;
+  }}
+
+  LocalClosed local_default = 1;
+  LocalClosed local_explicit = 2 [default = LOCAL_CLOSED_SECOND];
+  LocalClosed local_zero_override = 3 [default = LOCAL_CLOSED_ZERO];
+  NestedClosed nested_closed = 4;
+  legp2{edition_str}.LegacyColor legacy_closed = 5;
+  deped{edition_str}.DepClosedNonZero imported_closed = 6;
+  repeated LocalClosed rep_closed = 7;
+  map<string, deped{edition_str}.DepClosedMap> map_closed = 8;
+  oneof pick {{
+    LocalClosed oo_closed = 9;
+    int32 oo_num = 10;
+  }}
+}}
+""",
+    }
+    tag = f"closed_{edition_str}"
+    fds, gpb_mods, pbpy_mods = _compile_protos(
+        tmp_path,
+        files,
+        [leg_name, dep_name, main_name],
+        tag=tag,
+    )
+    resp, gen_mods = _generate_plugin_module(fds, [main_name], tag=tag)
+    assert not resp.error, resp.error
+
+    gen = gen_mods[f"main_closed_{edition_str}_omnibuf_pb.py"]
+    gpb = gpb_mods[main_name]
+    pbp = pbpy_mods.get(main_name)
+
+    # 1. Absent message resolves to first declared enumerator (non-zero) or explicit [default].
+    gen_abs = gen.Holder()
+    gpb_abs = gpb.Holder()
+    w_abs = gen_abs.marshal_omnibuf(deterministic=True)
+    assert w_abs == marshal_proto(gpb_abs, deterministic=True)
+    if pbp is not None:
+        assert w_abs == marshal_proto(pbp.Holder(), deterministic=True)
+
+    assert not gen_abs.has_local_default() and gen_abs.get_local_default() == 5
+    assert not gen_abs.has_local_explicit() and gen_abs.get_local_explicit() == 10
+    assert not gen_abs.has_local_zero_override() and gen_abs.get_local_zero_override() == 0
+    assert not gen_abs.has_nested_closed() and gen_abs.get_nested_closed() == 11
+    assert not gen_abs.has_legacy_closed() and gen_abs.get_legacy_closed() == 3
+    assert not gen_abs.has_imported_closed() and gen_abs.get_imported_closed() == 7
+    assert not gen_abs.has_oo_closed() and gen_abs.get_oo_closed() == 5
+
+    op_abs = gen.OpaqueHolder(w_abs)
+    assert op_abs.has_local_default() is False and op_abs.get_local_default() == 5
+    assert op_abs.has_local_explicit() is False and op_abs.get_local_explicit() == 10
+    assert op_abs.has_local_zero_override() is False and op_abs.get_local_zero_override() is None
+    assert op_abs.has_nested_closed() is False and op_abs.get_nested_closed() == 11
+    assert op_abs.has_legacy_closed() is False and op_abs.get_legacy_closed() == 3
+    assert op_abs.has_imported_closed() is False and op_abs.get_imported_closed() == 7
+    assert op_abs.has_oo_closed() is False and op_abs.get_oo_closed() == 5
+
+    assert not gpb_abs.HasField("local_default") and gpb_abs.local_default == 5
+    assert not gpb_abs.HasField("local_explicit") and gpb_abs.local_explicit == 10
+    assert not gpb_abs.HasField("local_zero_override") and gpb_abs.local_zero_override == 0
+    assert not gpb_abs.HasField("nested_closed") and gpb_abs.nested_closed == 11
+    assert not gpb_abs.HasField("legacy_closed") and gpb_abs.legacy_closed == 3
+    assert not gpb_abs.HasField("imported_closed") and gpb_abs.imported_closed == 7
+
+    # 2. Known values (including explicit first-value and explicit zero) match byte-for-byte across tiers.
+    gen_known = gen.Holder(
+        local_default=5,
+        local_explicit=10,
+        local_zero_override=0,
+        nested_closed=12,
+        legacy_closed=4,
+        imported_closed=8,
+        rep_closed=[5, 10, 0],
+        map_closed={"a": 0, "b": 1},
+        oo_closed=5,
+    )
+    gpb_known = gpb.Holder(
+        local_default=5,
+        local_explicit=10,
+        local_zero_override=0,
+        nested_closed=12,
+        legacy_closed=4,
+        imported_closed=8,
+        rep_closed=[5, 10, 0],
+        map_closed={"a": 0, "b": 1},
+        oo_closed=5,
+    )
+    w_known_gen = gen_known.marshal_omnibuf(deterministic=True)
+    w_known_gpb = marshal_proto(gpb_known, deterministic=True)
+    assert w_known_gen == w_known_gpb
+    assert w_known_gen != w_abs
+    if pbp is not None:
+        pbp_known = pbp.Holder(
+            local_default=5,
+            local_explicit=10,
+            local_zero_override=0,
+            nested_closed=12,
+            legacy_closed=4,
+            imported_closed=8,
+            rep_closed=[5, 10, 0],
+            map_closed={"a": 0, "b": 1},
+            pick=pbpy.Oneof("oo_closed", 5),
+        )
+        assert marshal_proto(pbp_known, deterministic=True) == w_known_gen
+
+    # Verify WireSint encoding via blind self-describing decode.
+    blind = decode_blind(gen_known.marshal_omnibuf(deterministic=True, self_describing=True))
+    assert blind["local_default"] == 5
+    assert blind["nested_closed"] == 12
+    assert blind["legacy_closed"] == 4
+    assert blind["imported_closed"] == 8
+    assert blind["rep_closed"] == [5, 10, 0]
+    assert blind["map_closed"] == {"a": 0, "b": 1}
+
+    # 3. Unknown numeric closed-enum values (positive and negative):
+    # Tier 1 + Opaque + pbpy preserve them; GPB skips unknown closed-enum values cleanly without error.
+    gen_unk = gen.Holder(
+        local_default=99,
+        local_explicit=-5,
+        nested_closed=42,
+        rep_closed=[5, 99, -5, 10],
+        map_closed={"known": 1, "future": 77, "neg": -3},
+        oo_closed=88,
+    )
+    w_unk = gen_unk.marshal_omnibuf(deterministic=True)
+
+    # Tier 1 round-trip preserves every unknown numeric value.
+    dec_gen_unk = gen.unmarshal_holder(w_unk)
+    assert dec_gen_unk == gen_unk
+    assert dec_gen_unk.get_local_default() == 99
+    assert dec_gen_unk.get_local_explicit() == -5
+    assert dec_gen_unk.get_nested_closed() == 42
+    assert dec_gen_unk.rep_closed == [5, 99, -5, 10]
+    assert dec_gen_unk.map_closed == {"known": 1, "future": 77, "neg": -3}
+    assert dec_gen_unk.which_pick() == "oo_closed"
+    assert dec_gen_unk.get_oo_closed() == 88
+
+    # Opaque view preserves every unknown numeric value.
+    op_unk = gen.OpaqueHolder(w_unk)
+    assert op_unk.has_local_default() is True and op_unk.get_local_default() == 99
+    assert op_unk.has_local_explicit() is True and op_unk.get_local_explicit() == -5
+    assert op_unk.has_nested_closed() is True and op_unk.get_nested_closed() == 42
+    assert op_unk.get_rep_closed() == [5, 99, -5, 10]
+    assert op_unk.get_map_closed() == {"known": 1, "future": 77, "neg": -3}
+    assert op_unk.which_pick() == "oo_closed"
+    assert op_unk.get_oo_closed() == 88
+
+    # Tier 2 pbpy preserves unknown numeric values on round-trip.
+    if pbp is not None:
+        dec_pbp_unk = unmarshal_proto(w_unk, pbp.Holder)
+        assert dec_pbp_unk.has_field("local_default") and int(dec_pbp_unk.local_default) == 99
+        assert dec_pbp_unk.has_field("local_explicit") and int(dec_pbp_unk.local_explicit) == -5
+        assert [int(x) for x in dec_pbp_unk.rep_closed] == [5, 99, -5, 10]
+        assert {k: int(v) for k, v in dec_pbp_unk.map_closed.items()} == {
+            "known": 1,
+            "future": 77,
+            "neg": -3,
+        }
+        assert dec_pbp_unk.pick is not None and dec_pbp_unk.pick.field == "oo_closed"
+        assert int(dec_pbp_unk.pick.value) == 88
+        assert marshal_proto(dec_pbp_unk, deterministic=True) == w_unk
+
+    # Tier 2 google.protobuf skips unknown closed-enum values cleanly without raising ValueError.
+    dec_gpb_unk = unmarshal_proto(w_unk, gpb.Holder)
+    assert not dec_gpb_unk.HasField("local_default") and dec_gpb_unk.local_default == 5
+    assert not dec_gpb_unk.HasField("local_explicit") and dec_gpb_unk.local_explicit == 10
+    assert not dec_gpb_unk.HasField("nested_closed") and dec_gpb_unk.nested_closed == 11
+    assert list(dec_gpb_unk.rep_closed) == [5, 10]
+    assert dict(dec_gpb_unk.map_closed) == {"known": 1}
+    assert dec_gpb_unk.WhichOneof("pick") is None
+
+    # Unknown closed enum on oneof branch does not clobber previously set oneof branch in GPB.
+    w_oo_keep = (
+        gen.Holder(oo_num=123).marshal_omnibuf() + gen.Holder(oo_closed=88).marshal_omnibuf()
+    )
+    dec_gpb_oo = unmarshal_proto(w_oo_keep, gpb.Holder)
+    assert dec_gpb_oo.WhichOneof("pick") == "oo_num"
+    assert dec_gpb_oo.oo_num == 123
+
+
+@pytest.mark.parametrize("edition_str", ["2023", "2024", "2026"])
+def test_editions_nonzero_defaults_all_types_and_replace_mode(
+    tmp_path: Path, edition_str: str
+) -> None:
+    """Non-zero [default = ...] (including -0.0, inf, -inf, nan, escapes, raw bytes, enums) across tiers."""
+    export_kw = "export " if edition_str in ("2024", "2026") else ""
+    proto = f"""edition = "{edition_str}";
+package defs{edition_str};
+
+{export_kw}enum ClosedColor {{
+  option features.enum_type = CLOSED;
+  CLOSED_COLOR_RED = 1;
+  CLOSED_COLOR_BLUE = 2;
+}}
+
+{export_kw}enum OpenMode {{
+  OPEN_MODE_UNSPECIFIED = 0;
+  OPEN_MODE_FAST = 7;
+}}
+
+{export_kw}message Config {{
+  int32 timeout_ms = 1 [default = 5000];
+  int64 min_i64 = 2 [default = -9223372036854775808];
+  uint32 max_u32 = 3 [default = 4294967295];
+  uint64 max_u64 = 4 [default = 18446744073709551615];
+  sint32 neg_s32 = 5 [default = -123];
+  sint64 neg_s64 = 6 [default = -456];
+  fixed32 fix32 = 7 [default = 77];
+  sfixed32 sfix32 = 8 [default = -88];
+  fixed64 fix64 = 9 [default = 99];
+  sfixed64 sfix64 = 10 [default = -101];
+  bool enabled = 11 [default = true];
+  float neg_zero_f32 = 12 [default = -0.0];
+  double neg_zero_f64 = 13 [default = -0.0];
+  float pos_inf_f32 = 14 [default = inf];
+  double neg_inf_f64 = 15 [default = -inf];
+  float nan_f32 = 16 [default = nan];
+  double nan_f64 = 17 [default = nan];
+  float tenth_f32 = 18 [default = 0.1];
+  string host = 19 [default = "localhost\\n\\"世界\\"\\t\\\\café"];
+  bytes magic = 20 [default = "\\000\\001\\377\\n\\"\\\\a"];
+  bytes single_nul = 21 [default = "\\000"];
+  ClosedColor color = 22;
+  ClosedColor explicit_color = 23 [default = CLOSED_COLOR_BLUE];
+  OpenMode mode = 24 [default = OPEN_MODE_FAST];
+  oneof pick {{
+    int32 oo_i32 = 25 [default = 77];
+    ClosedColor oo_color = 26;
+  }}
+}}
+"""
+    cfg_name = f"cfg_{edition_str}.proto"
+    tag = f"defs_{edition_str}"
+    fds, gpb_mods, pbpy_mods = _compile_protos(
+        tmp_path,
+        {cfg_name: proto},
+        [cfg_name],
+        tag=tag,
+    )
+    resp, gen_mods = _generate_plugin_module(fds, [cfg_name], tag=tag)
+    assert not resp.error, resp.error
+
+    gen = gen_mods[f"cfg_{edition_str}_omnibuf_pb.py"]
+    gpb = gpb_mods[cfg_name]
+    pbp = pbpy_mods.get(cfg_name)
+
+    want_host = 'localhost\n"世界"\t\\café'
+    want_magic = b'\x00\x01\xff\n"\\a'
+    want_tenth_f32 = float(struct.unpack("<f", struct.pack("<f", 0.1))[0])
+    neg_zero_f32_bits = _f32_bits(-0.0)
+    neg_zero_f64_bits = _f64_bits(-0.0)
+
+    def _assert_gen_defaults(m: Any) -> None:
+        assert not m.has_timeout_ms() and m.get_timeout_ms() == 5000
+        assert not m.has_min_i64() and m.get_min_i64() == -9223372036854775808
+        assert not m.has_max_u32() and m.get_max_u32() == 4294967295
+        assert not m.has_max_u64() and m.get_max_u64() == 18446744073709551615
+        assert not m.has_neg_s32() and m.get_neg_s32() == -123
+        assert not m.has_neg_s64() and m.get_neg_s64() == -456
+        assert not m.has_fix32() and m.get_fix32() == 77
+        assert not m.has_sfix32() and m.get_sfix32() == -88
+        assert not m.has_fix64() and m.get_fix64() == 99
+        assert not m.has_sfix64() and m.get_sfix64() == -101
+        assert not m.has_enabled() and m.get_enabled() is True
+        assert not m.has_neg_zero_f32() and _f32_bits(m.get_neg_zero_f32()) == neg_zero_f32_bits
+        assert not m.has_neg_zero_f64() and _f64_bits(m.get_neg_zero_f64()) == neg_zero_f64_bits
+        assert (
+            not m.has_pos_inf_f32() and math.isinf(m.get_pos_inf_f32()) and m.get_pos_inf_f32() > 0
+        )
+        assert (
+            not m.has_neg_inf_f64() and math.isinf(m.get_neg_inf_f64()) and m.get_neg_inf_f64() < 0
+        )
+        assert not m.has_nan_f32() and math.isnan(m.get_nan_f32())
+        assert not m.has_nan_f64() and math.isnan(m.get_nan_f64())
+        assert not m.has_tenth_f32() and m.get_tenth_f32() == want_tenth_f32
+        assert not m.has_host() and m.get_host() == want_host
+        assert not m.has_magic() and m.get_magic() == want_magic
+        assert not m.has_single_nul() and m.get_single_nul() == b"\x00"
+        assert not m.has_color() and m.get_color() == 1
+        assert not m.has_explicit_color() and m.get_explicit_color() == 2
+        assert not m.has_mode() and m.get_mode() == 7
+        assert m.which_pick() is None
+        assert not m.has_oo_i32() and m.get_oo_i32() == 77
+        assert not m.has_oo_color() and m.get_oo_color() == 1
+
+    def _assert_gpb_defaults(g: Any) -> None:
+        assert not g.HasField("timeout_ms") and g.timeout_ms == 5000
+        assert not g.HasField("min_i64") and g.min_i64 == -9223372036854775808
+        assert not g.HasField("max_u64") and g.max_u64 == 18446744073709551615
+        assert not g.HasField("enabled") and g.enabled is True
+        assert not g.HasField("neg_zero_f32") and _f32_bits(g.neg_zero_f32) == neg_zero_f32_bits
+        assert not g.HasField("neg_zero_f64") and _f64_bits(g.neg_zero_f64) == neg_zero_f64_bits
+        assert not g.HasField("pos_inf_f32") and math.isinf(g.pos_inf_f32) and g.pos_inf_f32 > 0
+        assert not g.HasField("neg_inf_f64") and math.isinf(g.neg_inf_f64) and g.neg_inf_f64 < 0
+        assert not g.HasField("nan_f32") and math.isnan(g.nan_f32)
+        assert not g.HasField("nan_f64") and math.isnan(g.nan_f64)
+        assert not g.HasField("tenth_f32") and g.tenth_f32 == want_tenth_f32
+        assert not g.HasField("host") and g.host == want_host
+        assert not g.HasField("magic") and g.magic == want_magic
+        assert not g.HasField("single_nul") and g.single_nul == b"\x00"
+        assert not g.HasField("color") and g.color == 1
+        assert not g.HasField("explicit_color") and g.explicit_color == 2
+        assert not g.HasField("mode") and g.mode == 7
+        assert g.WhichOneof("pick") is None
+        assert g.oo_i32 == 77
+        assert g.oo_color == 1
+
+    # 1. Empty message encodes to 0 bytes; absent fields resolve to declared defaults across all tiers.
+    empty_gen = gen.Config()
+    empty_gpb = gpb.Config()
+    assert empty_gen.marshal_omnibuf(deterministic=True) == b""
+    assert marshal_proto(empty_gpb, deterministic=True) == b""
+    _assert_gen_defaults(empty_gen)
+    _assert_gpb_defaults(empty_gpb)
+
+    op_empty = gen.OpaqueConfig(b"")
+    _assert_gen_defaults(op_empty)
+    assert bytes(op_empty.get_magic_view()) == want_magic
+    assert bytes(op_empty.get_single_nul_view()) == b"\x00"
+
+    if pbp is not None:
+        empty_pbp = pbp.Config()
+        assert marshal_proto(empty_pbp, deterministic=True) == b""
+        assert not empty_pbp.has_field("timeout_ms") and empty_pbp.timeout_ms == 5000
+        assert (
+            not empty_pbp.has_field("neg_zero_f64")
+            and _f64_bits(empty_pbp.neg_zero_f64) == neg_zero_f64_bits
+        )
+        assert not empty_pbp.has_field("color") and int(empty_pbp.color) == 1
+        assert not empty_pbp.has_field("magic") and empty_pbp.magic == want_magic
+
+    # 2. Present fields equal to declared default OR explicit 0/+0.0/False/""/b"" are emitted on wire.
+    gen_eq_def = gen.Config(
+        timeout_ms=5000,
+        enabled=True,
+        neg_zero_f32=-0.0,
+        neg_zero_f64=-0.0,
+        host=want_host,
+        magic=want_magic,
+        color=1,
+        explicit_color=2,
+        mode=7,
+        oo_i32=77,
+    )
+    gpb_eq_def = gpb.Config(
+        timeout_ms=5000,
+        enabled=True,
+        neg_zero_f32=-0.0,
+        neg_zero_f64=-0.0,
+        host=want_host,
+        magic=want_magic,
+        color=1,
+        explicit_color=2,
+        mode=7,
+        oo_i32=77,
+    )
+    w_eq_gen = gen_eq_def.marshal_omnibuf(deterministic=True)
+    w_eq_gpb = marshal_proto(gpb_eq_def, deterministic=True)
+    assert len(w_eq_gen) > 0
+    assert w_eq_gen == w_eq_gpb
+    if pbp is not None:
+        pbp_eq_def = pbp.Config(
+            timeout_ms=5000,
+            enabled=True,
+            neg_zero_f32=-0.0,
+            neg_zero_f64=-0.0,
+            host=want_host,
+            magic=want_magic,
+            color=1,
+            explicit_color=2,
+            mode=7,
+            pick=pbpy.Oneof("oo_i32", 77),
+        )
+        assert marshal_proto(pbp_eq_def, deterministic=True) == w_eq_gen
+
+    dec_eq_gen = gen.unmarshal_config(w_eq_gpb)
+    assert dec_eq_gen.has_timeout_ms() and dec_eq_gen.get_timeout_ms() == 5000
+    assert (
+        dec_eq_gen.has_neg_zero_f64()
+        and _f64_bits(dec_eq_gen.get_neg_zero_f64()) == neg_zero_f64_bits
+    )
+    assert dec_eq_gen.which_pick() == "oo_i32" and dec_eq_gen.get_oo_i32() == 77
+
+    dec_eq_gpb = unmarshal_proto(w_eq_gen, gpb.Config)
+    assert dec_eq_gpb.HasField("timeout_ms") and dec_eq_gpb.timeout_ms == 5000
+    assert (
+        dec_eq_gpb.HasField("neg_zero_f64")
+        and _f64_bits(dec_eq_gpb.neg_zero_f64) == neg_zero_f64_bits
+    )
+    assert dec_eq_gpb.WhichOneof("pick") == "oo_i32" and dec_eq_gpb.oo_i32 == 77
+
+    # Explicit 0 / +0.0 / False / "" / b"" override non-zero defaults and round-trip with presence.
+    gen_zeros = gen.Config(
+        timeout_ms=0,
+        enabled=False,
+        neg_zero_f32=0.0,
+        neg_zero_f64=0.0,
+        host="",
+        magic=b"",
+        single_nul=b"",
+        mode=0,
+        oo_i32=0,
+    )
+    gpb_zeros = gpb.Config(
+        timeout_ms=0,
+        enabled=False,
+        neg_zero_f32=0.0,
+        neg_zero_f64=0.0,
+        host="",
+        magic=b"",
+        single_nul=b"",
+        mode=0,
+        oo_i32=0,
+    )
+    w_z_gen = gen_zeros.marshal_omnibuf(deterministic=True)
+    w_z_gpb = marshal_proto(gpb_zeros, deterministic=True)
+    assert w_z_gen == w_z_gpb
+    dec_z_gen = gen.unmarshal_config(w_z_gpb)
+    assert dec_z_gen.has_timeout_ms() and dec_z_gen.get_timeout_ms() == 0
+    assert dec_z_gen.has_enabled() and dec_z_gen.get_enabled() is False
+    assert dec_z_gen.has_neg_zero_f32() and _f32_bits(dec_z_gen.get_neg_zero_f32()) == 0
+    assert dec_z_gen.has_neg_zero_f64() and _f64_bits(dec_z_gen.get_neg_zero_f64()) == 0
+    assert dec_z_gen.has_host() and dec_z_gen.get_host() == ""
+    assert dec_z_gen.has_magic() and dec_z_gen.get_magic() == b""
+    assert dec_z_gen.has_single_nul() and dec_z_gen.get_single_nul() == b""
+    assert dec_z_gen.has_mode() and dec_z_gen.get_mode() == 0
+    assert dec_z_gen.which_pick() == "oo_i32" and dec_z_gen.get_oo_i32() == 0
+
+    dec_z_gpb = unmarshal_proto(w_z_gen, gpb.Config)
+    assert dec_z_gpb.HasField("timeout_ms") and dec_z_gpb.timeout_ms == 0
+    assert dec_z_gpb.HasField("enabled") and dec_z_gpb.enabled is False
+    assert dec_z_gpb.HasField("neg_zero_f32") and _f32_bits(dec_z_gpb.neg_zero_f32) == 0
+    assert dec_z_gpb.HasField("neg_zero_f64") and _f64_bits(dec_z_gpb.neg_zero_f64) == 0
+    assert dec_z_gpb.HasField("host") and dec_z_gpb.host == ""
+    assert dec_z_gpb.HasField("magic") and dec_z_gpb.magic == b""
+    assert dec_z_gpb.HasField("mode") and dec_z_gpb.mode == 0
+    assert dec_z_gpb.WhichOneof("pick") == "oo_i32" and dec_z_gpb.oo_i32 == 0
+
+    # 3. Replace mode clears dirty destination back to absent + declared defaults across all tiers.
+    dirty_gen = gen.Config(
+        timeout_ms=0,
+        enabled=False,
+        neg_zero_f32=0.0,
+        neg_zero_f64=0.0,
+        pos_inf_f32=1.0,
+        neg_inf_f64=2.0,
+        nan_f32=3.0,
+        nan_f64=4.0,
+        host="override",
+        magic=b"x",
+        color=99,
+        explicit_color=1,
+        mode=0,
+        oo_i32=0,
+    )
+    gen.unmarshal_config(b"", dirty_gen)
+    _assert_gen_defaults(dirty_gen)
+    assert dirty_gen.marshal_omnibuf() == b""
+
+    dirty_gpb = gpb.Config(
+        timeout_ms=0,
+        enabled=False,
+        neg_zero_f32=0.0,
+        neg_zero_f64=0.0,
+        pos_inf_f32=1.0,
+        neg_inf_f64=2.0,
+        nan_f32=3.0,
+        nan_f64=4.0,
+        host="override",
+        magic=b"x",
+        color=2,
+        explicit_color=1,
+        mode=0,
+        oo_i32=0,
+    )
+    unmarshal_proto(b"", dirty_gpb)
+    _assert_gpb_defaults(dirty_gpb)
+    assert marshal_proto(dirty_gpb) == b""
+
+    if pbp is not None:
+        dirty_pbp = pbp.Config(
+            timeout_ms=0,
+            enabled=False,
+            neg_zero_f64=0.0,
+            host="override",
+            magic=b"x",
+            color=99,
+            pick=pbpy.Oneof("oo_i32", 0),
+        )
+        unmarshal_proto(b"", dirty_pbp)
+        assert not dirty_pbp.has_field("timeout_ms") and dirty_pbp.timeout_ms == 5000
+        assert not dirty_pbp.has_field("enabled") and dirty_pbp.enabled is True
+        assert (
+            not dirty_pbp.has_field("neg_zero_f64")
+            and _f64_bits(dirty_pbp.neg_zero_f64) == neg_zero_f64_bits
+        )
+        assert not dirty_pbp.has_field("host") and dirty_pbp.host == want_host
+        assert not dirty_pbp.has_field("magic") and dirty_pbp.magic == want_magic
+        assert not dirty_pbp.has_field("color") and int(dirty_pbp.color) == 1
+        assert dirty_pbp.pick is None
+        assert marshal_proto(dirty_pbp) == b""
+
+    # 4. Opaque view reads explicit zeros/overrides and clearing back to None resolves defaults again.
+    op_z = gen.OpaqueConfig(w_z_gen)
+    assert op_z.has_timeout_ms() and op_z.get_timeout_ms() == 0
+    assert op_z.has_enabled() and op_z.get_enabled() is False
+    assert op_z.has_neg_zero_f64() and _f64_bits(op_z.get_neg_zero_f64()) == 0
+    assert op_z.has_magic() and op_z.get_magic() == b""
+    assert bytes(op_z.get_magic_view()) == b""
+    assert op_z.which_pick() == "oo_i32" and op_z.get_oo_i32() == 0
+
+    op_z.set_timeout_ms(None)
+    op_z.set_enabled(None)
+    op_z.set_neg_zero_f32(None)
+    op_z.set_neg_zero_f64(None)
+    op_z.set_host(None)
+    op_z.set_magic(None)
+    op_z.set_single_nul(None)
+    op_z.set_mode(None)
+    op_z.set_oo_i32(None)
+    _assert_gen_defaults(op_z)
+    assert bytes(op_z.get_magic_view()) == want_magic
+    assert op_z.marshal() == b""
+
+
+def test_editions_unescape_proto_bytes_and_parse_default_value() -> None:
+    """Direct unit tests for C-escape bytes unescaping and default_value parsing."""
+    raw = r"\a\b\f\n\r\t\v\\\'\"\?\0\007\077\377\x0\xf\xab\xAB\u00e9\U0001f600hi"
+    assert unescape_proto_bytes(raw) == (
+        b"\x07\x08\x0c\n\r\t\x0b\\'\"?\x00\x07\x3f\xff\x00\x0f\xab\xab" + "é😀hi".encode()
+    )
+    assert parse_default_value(d.FieldDescriptorProto.TYPE_BOOL, "true") is True
+    assert parse_default_value(d.FieldDescriptorProto.TYPE_BOOL, "false") is False
+    assert _f32_bits(parse_default_value(d.FieldDescriptorProto.TYPE_FLOAT, "-0")) == _f32_bits(
+        -0.0
+    )
+    assert _f64_bits(parse_default_value(d.FieldDescriptorProto.TYPE_DOUBLE, "-0.0")) == _f64_bits(
+        -0.0
+    )
+    assert math.isinf(parse_default_value(d.FieldDescriptorProto.TYPE_DOUBLE, "inf"))
+    assert parse_default_value(d.FieldDescriptorProto.TYPE_DOUBLE, "-inf") < 0
+    assert math.isnan(parse_default_value(d.FieldDescriptorProto.TYPE_FLOAT, "nan"))
+    assert parse_default_value(d.FieldDescriptorProto.TYPE_ENUM, "B", {"A": 5, "B": 10}) == 10
+
+    with pytest.raises(ValueError, match="trailing backslash"):
+        unescape_proto_bytes("\\")
+    with pytest.raises(ValueError, match="octal escape out of range"):
+        unescape_proto_bytes("\\400")
+    with pytest.raises(ValueError, match="invalid hex escape"):
+        unescape_proto_bytes("\\xZZ")
