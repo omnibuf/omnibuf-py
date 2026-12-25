@@ -13,47 +13,47 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 382,
-          "opsPerSec": 2614607,
+          "nsPerOp": 367,
+          "opsPerSec": 2726440,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (@dataclass)",
-          "nsPerOp": 415,
-          "opsPerSec": 2411620,
+          "nsPerOp": 367,
+          "opsPerSec": 2724070,
           "wireBytes": 366,
           "highlight": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 954,
-          "opsPerSec": 1048651,
+          "nsPerOp": 939,
+          "opsPerSec": 1064418,
           "wireBytes": 341
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 445,
-          "opsPerSec": 2249176,
+          "nsPerOp": 456,
+          "opsPerSec": 2191216,
           "wireBytes": 341
         },
         {
           "name": "msgspec",
-          "nsPerOp": 643,
-          "opsPerSec": 1555575,
+          "nsPerOp": 637,
+          "opsPerSec": 1568986,
           "wireBytes": 634
         },
         {
           "name": "msgpack",
-          "nsPerOp": 1702,
-          "opsPerSec": 587614,
+          "nsPerOp": 1677,
+          "opsPerSec": 596234,
           "wireBytes": 634
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 4893,
-          "opsPerSec": 204360,
+          "nsPerOp": 4842,
+          "opsPerSec": 206521,
           "wireBytes": 874
         }
       ]
@@ -65,41 +65,41 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 1702,
-          "opsPerSec": 587374,
+          "nsPerOp": 1753,
+          "opsPerSec": 570481,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (@dataclass)",
-          "nsPerOp": 1712,
-          "opsPerSec": 584198,
+          "nsPerOp": 1753,
+          "opsPerSec": 570368,
           "highlight": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 3393,
-          "opsPerSec": 294747
+          "nsPerOp": 3246,
+          "opsPerSec": 308030
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 4714,
-          "opsPerSec": 212147
+          "nsPerOp": 4418,
+          "opsPerSec": 226334
         },
         {
           "name": "msgspec",
-          "nsPerOp": 2169,
-          "opsPerSec": 461089
+          "nsPerOp": 2174,
+          "opsPerSec": 459892
         },
         {
           "name": "msgpack",
-          "nsPerOp": 4084,
-          "opsPerSec": 244872
+          "nsPerOp": 4072,
+          "opsPerSec": 245578
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 6374,
-          "opsPerSec": 156898
+          "nsPerOp": 6171,
+          "opsPerSec": 162057
         }
       ]
     },
@@ -110,35 +110,35 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 500,
-          "opsPerSec": 2000246,
+          "nsPerOp": 470,
+          "opsPerSec": 2127703,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 2214,
-          "opsPerSec": 451679
+          "nsPerOp": 2252,
+          "opsPerSec": 444133
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 798,
-          "opsPerSec": 1253525
+          "nsPerOp": 985,
+          "opsPerSec": 1015570
         },
         {
           "name": "msgspec",
-          "nsPerOp": 1231,
-          "opsPerSec": 812349
+          "nsPerOp": 1216,
+          "opsPerSec": 822704
         },
         {
           "name": "msgpack",
-          "nsPerOp": 2925,
-          "opsPerSec": 341907
+          "nsPerOp": 2861,
+          "opsPerSec": 349572
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 4876,
-          "opsPerSec": 205091
+          "nsPerOp": 4828,
+          "opsPerSec": 207115
         }
       ]
     },
@@ -149,35 +149,35 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 762,
-          "opsPerSec": 1312163,
+          "nsPerOp": 765,
+          "opsPerSec": 1307688,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 3287,
-          "opsPerSec": 304184
+          "nsPerOp": 3261,
+          "opsPerSec": 306635
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 1396,
-          "opsPerSec": 716171
+          "nsPerOp": 1572,
+          "opsPerSec": 636187
         },
         {
           "name": "msgspec",
-          "nsPerOp": 1884,
-          "opsPerSec": 530683
+          "nsPerOp": 1840,
+          "opsPerSec": 543342
         },
         {
           "name": "msgpack",
-          "nsPerOp": 4552,
-          "opsPerSec": 219688
+          "nsPerOp": 4525,
+          "opsPerSec": 221006
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 10098,
-          "opsPerSec": 99034
+          "nsPerOp": 9953,
+          "opsPerSec": 100470
         }
       ]
     },
@@ -188,47 +188,47 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 2131,
-          "opsPerSec": 469337,
+          "nsPerOp": 1866,
+          "opsPerSec": 536009,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (@dataclass)",
-          "nsPerOp": 1960,
-          "opsPerSec": 510241,
+          "nsPerOp": 1736,
+          "opsPerSec": 575916,
           "wireBytes": 39256,
           "highlight": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 3436,
-          "opsPerSec": 291050,
+          "nsPerOp": 3352,
+          "opsPerSec": 298324,
           "wireBytes": 39227
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 2372,
-          "opsPerSec": 421648,
+          "nsPerOp": 2447,
+          "opsPerSec": 408586,
           "wireBytes": 39227
         },
         {
           "name": "msgspec",
-          "nsPerOp": 1956,
-          "opsPerSec": 511349,
+          "nsPerOp": 1920,
+          "opsPerSec": 520837,
           "wireBytes": 39516
         },
         {
           "name": "msgpack",
-          "nsPerOp": 3255,
-          "opsPerSec": 307226,
+          "nsPerOp": 3051,
+          "opsPerSec": 327802,
           "wireBytes": 39516
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 69798,
-          "opsPerSec": 14327,
+          "nsPerOp": 70053,
+          "opsPerSec": 14275,
           "wireBytes": 39752
         }
       ]
@@ -240,35 +240,35 @@
       "results": [
         {
           "name": "OmniBuf (Generated)",
-          "nsPerOp": 2472,
-          "opsPerSec": 404562,
+          "nsPerOp": 2366,
+          "opsPerSec": 422634,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "protobuf-py",
-          "nsPerOp": 13793,
-          "opsPerSec": 72502
+          "nsPerOp": 13614,
+          "opsPerSec": 73456
         },
         {
           "name": "google.protobuf (upb)",
-          "nsPerOp": 4563,
-          "opsPerSec": 219174
+          "nsPerOp": 4940,
+          "opsPerSec": 202443
         },
         {
           "name": "msgspec",
-          "nsPerOp": 7256,
-          "opsPerSec": 137818
+          "nsPerOp": 7175,
+          "opsPerSec": 139370
         },
         {
           "name": "msgpack",
-          "nsPerOp": 19081,
-          "opsPerSec": 52407
+          "nsPerOp": 19011,
+          "opsPerSec": 52601
         },
         {
           "name": "json (stdlib)",
-          "nsPerOp": 64911,
-          "opsPerSec": 15406
+          "nsPerOp": 65183,
+          "opsPerSec": 15342
         }
       ]
     }

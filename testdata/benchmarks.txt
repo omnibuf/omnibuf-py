@@ -8,67 +8,67 @@ Methodology: Full decode reads all 11 fields; mutations check city and increment
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf (Generated) | 382 ns | 2,614,607 | 366 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 415 ns | 2,411,620 | 366 | 1.08x slower |
-| protobuf-py | 954 ns | 1,048,651 | 341 | 2.49x slower |
-| google.protobuf (upb) | 445 ns | 2,249,176 | 341 | 1.16x slower |
-| msgspec | 643 ns | 1,555,575 | 634 | 1.68x slower |
-| msgpack | 1,702 ns | 587,614 | 634 | 4.45x slower |
-| json (stdlib) | 4,893 ns | 204,360 | 874 | 12.79x slower |
+| OmniBuf (Generated) | 367 ns | 2,726,440 | 366 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 367 ns | 2,724,070 | 366 | 1.00x (baseline) |
+| protobuf-py | 939 ns | 1,064,418 | 341 | 2.56x slower |
+| google.protobuf (upb) | 456 ns | 2,191,216 | 341 | 1.24x slower |
+| msgspec | 637 ns | 1,568,986 | 634 | 1.74x slower |
+| msgpack | 1,677 ns | 596,234 | 634 | 4.57x slower |
+| json (stdlib) | 4,842 ns | 206,521 | 874 | 13.20x slower |
 
 ### 2. Full Message Decode Speed
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 1,702 ns | 587,374 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 1,712 ns | 584,198 | 1.00x (baseline) |
-| protobuf-py | 3,393 ns | 294,747 | 1.99x slower |
-| google.protobuf (upb) | 4,714 ns | 212,147 | 2.77x slower |
-| msgspec | 2,169 ns | 461,089 | 1.27x slower |
-| msgpack | 4,084 ns | 244,872 | 2.40x slower |
-| json (stdlib) | 6,374 ns | 156,898 | 3.74x slower |
+| OmniBuf (Generated) | 1,753 ns | 570,481 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 1,753 ns | 570,368 | 1.00x (baseline) |
+| protobuf-py | 3,246 ns | 308,030 | 1.85x slower |
+| google.protobuf (upb) | 4,418 ns | 226,334 | 2.52x slower |
+| msgspec | 2,174 ns | 459,892 | 1.24x slower |
+| msgpack | 4,072 ns | 245,578 | 2.32x slower |
+| json (stdlib) | 6,171 ns | 162,057 | 3.52x slower |
 
 ### 3. Read a Single Nested Field
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 500 ns | 2,000,246 | 1.00x (baseline) |
-| protobuf-py | 2,214 ns | 451,679 | 4.43x slower |
-| google.protobuf (upb) | 798 ns | 1,253,525 | 1.60x slower |
-| msgspec | 1,231 ns | 812,349 | 2.46x slower |
-| msgpack | 2,925 ns | 341,907 | 5.85x slower |
-| json (stdlib) | 4,876 ns | 205,091 | 9.75x slower |
+| OmniBuf (Generated) | 470 ns | 2,127,703 | 1.00x (baseline) |
+| protobuf-py | 2,252 ns | 444,133 | 4.79x slower |
+| google.protobuf (upb) | 985 ns | 1,015,570 | 2.10x slower |
+| msgspec | 1,216 ns | 822,704 | 2.59x slower |
+| msgpack | 2,861 ns | 349,572 | 6.09x slower |
+| json (stdlib) | 4,828 ns | 207,115 | 10.27x slower |
 
 ### 4. Selective Single-Field Mutation
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 762 ns | 1,312,163 | 1.00x (baseline) |
-| protobuf-py | 3,287 ns | 304,184 | 4.31x slower |
-| google.protobuf (upb) | 1,396 ns | 716,171 | 1.83x slower |
-| msgspec | 1,884 ns | 530,683 | 2.47x slower |
-| msgpack | 4,552 ns | 219,688 | 5.97x slower |
-| json (stdlib) | 10,098 ns | 99,034 | 13.25x slower |
+| OmniBuf (Generated) | 765 ns | 1,307,688 | 1.00x (baseline) |
+| protobuf-py | 3,261 ns | 306,635 | 4.26x slower |
+| google.protobuf (upb) | 1,572 ns | 636,187 | 2.06x slower |
+| msgspec | 1,840 ns | 543,342 | 2.41x slower |
+| msgpack | 4,525 ns | 221,006 | 5.92x slower |
+| json (stdlib) | 9,953 ns | 100,470 | 13.02x slower |
 
 ### 5. Large Embedded Message Encode
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf (Generated) | 2,131 ns | 469,337 | 39256 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 1,960 ns | 510,241 | 39256 | 1.09x faster |
-| protobuf-py | 3,436 ns | 291,050 | 39227 | 1.61x slower |
-| google.protobuf (upb) | 2,372 ns | 421,648 | 39227 | 1.11x slower |
-| msgspec | 1,956 ns | 511,349 | 39516 | 1.09x faster |
-| msgpack | 3,255 ns | 307,226 | 39516 | 1.53x slower |
-| json (stdlib) | 69,798 ns | 14,327 | 39752 | 32.76x slower |
+| OmniBuf (Generated) | 1,866 ns | 536,009 | 39256 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 1,736 ns | 575,916 | 39256 | 1.07x faster |
+| protobuf-py | 3,352 ns | 298,324 | 39227 | 1.80x slower |
+| google.protobuf (upb) | 2,447 ns | 408,586 | 39227 | 1.31x slower |
+| msgspec | 1,920 ns | 520,837 | 39516 | 1.00x (baseline) |
+| msgpack | 3,051 ns | 327,802 | 39516 | 1.64x slower |
+| json (stdlib) | 70,053 ns | 14,275 | 39752 | 37.55x slower |
 
 ### 6. Embedded Message Growth
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 2,472 ns | 404,562 | 1.00x (baseline) |
-| protobuf-py | 13,793 ns | 72,502 | 5.58x slower |
-| google.protobuf (upb) | 4,563 ns | 219,174 | 1.85x slower |
-| msgspec | 7,256 ns | 137,818 | 2.94x slower |
-| msgpack | 19,081 ns | 52,407 | 7.72x slower |
-| json (stdlib) | 64,911 ns | 15,406 | 26.26x slower |
+| OmniBuf (Generated) | 2,366 ns | 422,634 | 1.00x (baseline) |
+| protobuf-py | 13,614 ns | 73,456 | 5.75x slower |
+| google.protobuf (upb) | 4,940 ns | 202,443 | 2.09x slower |
+| msgspec | 7,175 ns | 139,370 | 3.03x slower |
+| msgpack | 19,011 ns | 52,601 | 8.03x slower |
+| json (stdlib) | 65,183 ns | 15,342 | 27.55x slower |
