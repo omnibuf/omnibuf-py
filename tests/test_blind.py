@@ -205,10 +205,10 @@ def test_inner_empty_field0_name_clears_inherited_name_and_blind_json_neg_zero()
     enc.end_submsg()
     assert decode_blind(enc.finish()) == {"sub": {"field_1": 55}}
 
-    # Verify -0.0 preserved in decode_blind_json for both allow_nan=False and allow_nan=True
+    # Verify -0.0 preserved as canonical "-0" in decode_blind_json for both allow_nan=False and allow_nan=True
     enc_nz = Encoder()
     enc_nz.write_float32(1, -0.0)
     enc_nz.write_float64(2, -0.0)
     nz_pkt = enc_nz.finish()
-    assert decode_blind_json(nz_pkt, allow_nan=False) == '{"field_1":-0.0,"field_2":-0.0}'
-    assert decode_blind_json(nz_pkt, allow_nan=True) == '{"field_1":-0.0,"field_2":-0.0}'
+    assert decode_blind_json(nz_pkt, allow_nan=False) == '{"field_1":-0,"field_2":-0}'
+    assert decode_blind_json(nz_pkt, allow_nan=True) == '{"field_1":-0,"field_2":-0}'

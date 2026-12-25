@@ -157,9 +157,9 @@ fn format_allow_nan_val(dst: &mut String, val: &BlindValue, step: &str, cur_inde
             } else {
                 let mut b = ryu::Buffer::new();
                 let s = b.format_finite(*f);
-                if s != "-0.0"
-                    && let Some(stripped) = s.strip_suffix(".0")
-                {
+                if s == "-0.0" {
+                    dst.push_str("-0");
+                } else if let Some(stripped) = s.strip_suffix(".0") {
                     dst.push_str(stripped);
                 } else {
                     dst.push_str(s);
@@ -178,9 +178,9 @@ fn format_allow_nan_val(dst: &mut String, val: &BlindValue, step: &str, cur_inde
             } else {
                 let mut b = ryu::Buffer::new();
                 let s = b.format_finite(*f);
-                if s != "-0.0"
-                    && let Some(stripped) = s.strip_suffix(".0")
-                {
+                if s == "-0.0" {
+                    dst.push_str("-0");
+                } else if let Some(stripped) = s.strip_suffix(".0") {
                     dst.push_str(stripped);
                 } else {
                     dst.push_str(s);
