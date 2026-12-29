@@ -656,7 +656,7 @@ def _validate_container_entry(
     wt: int,
     depth: int,
     limit_depth: int,
-    check_utf8: bool = False,
+    check_utf8: bool = True,
 ) -> int:
     if wt == WIRE_BOOL_FALSE:
         if pos >= len(body) or body[pos] > 1:
@@ -672,7 +672,7 @@ def validate_value(
     depth: int = 0,
     limit_depth: int = MAX_NESTING_DEPTH,
     end: int | None = None,
-    check_utf8: bool = False,
+    check_utf8: bool = True,
 ) -> int:
     """Recursively validates a field payload at data[pos] enforcing MAX_NESTING_DEPTH."""
     if depth > limit_depth:

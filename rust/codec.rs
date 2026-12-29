@@ -79,12 +79,28 @@ impl<'a, 'py> DecodeSliceOpts<'a, 'py> {
     }
 }
 
+const INITIAL_TLS_ENCODER_CAP: usize = 4096;
+const MAX_RETAINED_TLS_ENCODER_CAP: usize = 256 * 1024;
+
 thread_local! {
-    static TLS_ENCODER: RefCell<Encoder> = RefCell::new(Encoder::new(4096));
+    static TLS_ENCODER: RefCell<Encoder> = RefCell::new(Encoder::new(INITIAL_TLS_ENCODER_CAP));
     // Stores Copy `(cls_ptr, codec_obj_ptr, epoch)` tuples for GIL-protected lookup.
     // Entries carry no owning Python reference and are invalidated whenever
     // `DATACLASS_CODECS` evicts an entry by advancing `DATACLASS_CACHE_EPOCH`.
     static TLS_DC_CACHE: Cell<[(usize, usize, u64); 4]> = const { Cell::new([(0, 0, 0); 4]) };
+}
+
+struct TlsEncoderTrimGuard<'a>(&'a mut Encoder);
+
+impl Drop for TlsEncoderTrimGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let buf = self.0.buf_mut();
+        if buf.capacity() > MAX_RETAINED_TLS_ENCODER_CAP {
+            buf.clear();
+            buf.shrink_to(INITIAL_TLS_ENCODER_CAP);
+        }
+    }
 }
 
 #[cfg(not(any(Py_GIL_DISABLED, PyPy, GraalPy, Py_LIMITED_API)))]
@@ -536,7 +552,7 @@ unsafe fn slot_submsg_min_wire_size(
         if obj_ptr.is_null() || !inner.fast_slot_encode || ffi::Py_IS_TYPE(obj_ptr, cls_ptr) == 0 {
             return 0;
         }
-        let mut sz = inner.min_wire_reserve;
+        let mut sz = 0usize;
         for fp in &inner.fields {
             if let FieldPlanKind::Scalar { kind, .. } = &fp.kind {
                 match kind {
@@ -581,7 +597,16 @@ fn backpatch_container_fast(dst: &mut Vec<u8>, len_pos: usize) {
 #[inline(always)]
 fn backpatch_container_len4(dst: &mut Vec<u8>, len_pos: usize) {
     let sub_len = dst.len() - (len_pos + 4);
-    if sub_len <= 536_870_911 {
+    if sub_len <= 16_383 {
+        let old_len = dst.len();
+        dst.copy_within(len_pos + 4..old_len, len_pos + 2);
+        dst.truncate(old_len - 2);
+        let u = (((sub_len as u16) << 2) | 2).to_le();
+        // SAFETY: `len_pos + 2 <= dst.len()`, so the 2-byte length slot is within the initialized `Vec`.
+        unsafe {
+            core::ptr::write_unaligned(dst.as_mut_ptr().add(len_pos).cast::<u16>(), u);
+        }
+    } else if sub_len <= 536_870_911 {
         let u = (((sub_len as u32) << 3) | 4).to_le();
         // SAFETY: `len_pos + 4 <= dst.len()`, so the 4-byte length placeholder is within the initialized `Vec`.
         unsafe {
@@ -6175,12 +6200,13 @@ impl CompiledCodec {
         let inner = self.inner_plan(py)?;
         TLS_ENCODER.with(|cell| {
             if let Ok(mut enc) = cell.try_borrow_mut() {
-                enc.reset();
+                let guard = TlsEncoderTrimGuard(&mut enc);
+                guard.0.reset();
                 if self_describing {
-                    self.write_field0(py, enc.buf_mut(), msg_ptr, inner)?;
+                    self.write_field0(py, guard.0.buf_mut(), msg_ptr, inner)?;
                 }
-                self.encode_msg_into(py, &mut enc, msg_ptr, deterministic, 0)?;
-                Ok(PyBytes::new(py, enc.as_bytes()))
+                self.encode_msg_into(py, guard.0, msg_ptr, deterministic, 0)?;
+                Ok(PyBytes::new(py, guard.0.as_bytes()))
             } else {
                 let mut fallback = Encoder::new(256);
                 if self_describing {

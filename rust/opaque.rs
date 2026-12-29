@@ -1461,7 +1461,11 @@ impl OpaqueView {
             let (b1_start, b1_end) = spans[0];
             self.backing.subslice(py, b1_start, b1_end)
         } else {
-            let total: usize = spans.iter().map(|(s, e)| e - s).sum();
+            let mut total = 0usize;
+            for &(s, e) in &spans {
+                validate_message_slice(py, &slice[s..e], 0)?;
+                total = total.saturating_add(e - s);
+            }
             let mut merged = Vec::with_capacity(total);
             for (s, e) in spans {
                 merged.extend_from_slice(&slice[s..e]);
@@ -2381,8 +2385,14 @@ pub fn opaque_get_submsg_slice_py<'py>(
                     break;
                 };
                 pos = next_p;
-                let vec = merged.get_or_insert_with(|| slice[b1_s..b1_e].to_vec());
-                vec.extend_from_slice(&slice[bn_s..bn_e]);
+                if merged.is_none() {
+                    validate_message_slice(py, &slice[b1_s..b1_e], 0)?;
+                    merged = Some(slice[b1_s..b1_e].to_vec());
+                }
+                validate_message_slice(py, &slice[bn_s..bn_e], 0)?;
+                if let Some(ref mut vec) = merged {
+                    vec.extend_from_slice(&slice[bn_s..bn_e]);
+                }
             }
             Some(merged.unwrap_or_else(|| slice[b1_s..b1_e].to_vec()))
         } else {

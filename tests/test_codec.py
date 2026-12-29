@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import make_dataclass
+from typing import Any
+
 import pytest
 
 import omnibuf
@@ -191,3 +194,89 @@ def test_package_version_matches_pyproject() -> None:
     pyproject = pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml"
     expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
     assert omnibuf.__version__ == expected
+
+
+def test_decoder_cumulative_max_elements() -> None:
+    """Pure-Python Decoder must enforce max_elements cumulatively across arrays, maps, and submsgs."""
+    enc = Encoder()
+    enc.begin_array(1, WIRE_UINT, 3)
+    for i in range(3):
+        enc.write_elem_uint(i)
+    enc.end_array()
+    enc.begin_array(2, WIRE_UINT, 3)
+    for i in range(3):
+        enc.write_elem_uint(i + 10)
+    enc.end_array()
+    enc.begin_submsg(3)
+    enc.begin_map(1, omnibuf.WIRE_STRING, WIRE_UINT, 3)
+    for i in range(3):
+        enc.write_elem_string(f"k{i}")
+        enc.write_elem_uint(i)
+    enc.end_map()
+    enc.end_submsg()
+    pkt = enc.finish()
+
+    def decode_all(limit: int) -> tuple[list[int], list[int], dict[str, int]]:
+        dec = Decoder(pkt, max_elements=limit)
+        assert dec.read_tag() == (1, WIRE_ARRAY)
+        a1 = dec.read_uint64_array()
+        assert dec.read_tag() == (2, WIRE_ARRAY)
+        a2 = dec.read_uint64_array()
+        assert dec.read_tag() == (3, omnibuf.WIRE_SUB_MSG)
+        sub = dec.read_submsg_decoder()
+        assert sub.read_tag() == (1, omnibuf.WIRE_MAP)
+        m = sub.read_map_str_uint()
+        return a1, a2, m
+
+    a1, a2, m = decode_all(9)
+    assert a1 == [0, 1, 2]
+    assert a2 == [10, 11, 12]
+    assert m == {"k0": 0, "k1": 1, "k2": 2}
+
+    with pytest.raises(OmniBufDecodeError):
+        decode_all(8)
+    with pytest.raises(OmniBufDecodeError):
+        decode_all(5)
+    with pytest.raises(OmniBufDecodeError):
+        Decoder(pkt, max_elements=-1)
+    with pytest.raises(OmniBufDecodeError):
+        Decoder(pkt, max_elements=True)
+
+
+def test_fast_slot_encode_emits_canonical_container_lengths() -> None:
+    """Fast-slot encoding must emit canonical 2-byte container lengths when body <= 16,383 bytes."""
+    from omnibuf import decode_tag, decode_varint, omnibuf_field, omnibuf_message
+
+    # Build a slotted child dataclass with 60 fields (all default 0 -> tiny wire payload).
+    # Previously `min_wire_reserve = 60 * 8 = 480` caused 40 children to exceed 16,383 in `arr_min`,
+    # emitting a non-canonical 4-byte container length for a small WireArray.
+    child_fields: list[tuple[str, Any, Any]] = [
+        (f"f{i}", int, omnibuf_field(i, default=0, wire="uint32", omitempty=False))
+        for i in range(1, 61)
+    ]
+    wide_child: Any = omnibuf_message(make_dataclass("WideChild", child_fields, slots=True))
+    parent_box: Any = omnibuf_message(
+        make_dataclass(
+            "ParentBox",
+            [("items", list[wide_child], omnibuf_field(1, default_factory=list, omitempty=False))],
+            slots=True,
+        )
+    )
+
+    msg = parent_box(items=[wide_child() for _ in range(40)])
+    wire = omnibuf.marshal(msg)
+
+    fnum, wt, pos = decode_tag(wire, 0)
+    assert (fnum, wt) == (1, WIRE_ARRAY)
+    body_len, len_width = decode_varint(wire, pos)
+    assert body_len <= 16_383
+    assert len_width == 2, f"expected canonical 2-byte container length, got {len_width} bytes"
+    decoded: Any = omnibuf.unmarshal(wire, parent_box)
+    assert len(decoded.items) == 40
+
+    # Exercise TLS_ENCODER shrink guard after a >256 KiB encode.
+    big = AnnotatedPeerUpdate(router_id="a" * (300 * 1024))
+    big_wire = omnibuf.marshal(big)
+    assert len(big_wire) > 300 * 1024
+    small = AnnotatedPeerUpdate(router_id="ok")
+    assert omnibuf.unmarshal(omnibuf.marshal(small), AnnotatedPeerUpdate).router_id == "ok"

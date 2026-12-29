@@ -182,3 +182,42 @@ def test_opaque_generalized_fast_scalar_setters() -> None:
     assert res.f14_float64 == -2.25
     assert res.f15_fixed32 == 0xDEAD_BEEF
     assert res.f16_fixed64 == 0xCAFE_BABE_1234_5678
+
+
+def test_opaque_submsg_concatenated_truncated_segments_rejected() -> None:
+    """Spec section 2: each WireSubMsg segment must be valid within its own ByteLen before merge."""
+    seg1 = encode_tag(1, omnibuf_wire.WIRE_STRING) + encode_varint(5)
+    seg2 = b"hello"
+    malformed = (
+        encode_tag(9, WIRE_SUB_MSG)
+        + encode_varint(len(seg1))
+        + seg1
+        + encode_tag(9, WIRE_SUB_MSG)
+        + encode_varint(len(seg2))
+        + seg2
+    )
+
+    op = peer_omnibuf_pb.OpaquePeerUpdate(malformed)
+    with pytest.raises(OmniBufDecodeError):
+        op.opaque_location()
+    with pytest.raises(OmniBufDecodeError):
+        omnibuf.opaque_get_submsg_slice(malformed, 9)
+
+    # Valid split segments must still merge cleanly.
+    valid_seg1 = encode_tag(3, omnibuf_wire.WIRE_STRING) + encode_varint(6) + b"Berlin"
+    valid_seg2 = encode_tag(4, WIRE_UINT) + encode_varint(7)
+    valid_split = (
+        encode_tag(9, WIRE_SUB_MSG)
+        + encode_varint(len(valid_seg1))
+        + valid_seg1
+        + encode_tag(9, WIRE_SUB_MSG)
+        + encode_varint(len(valid_seg2))
+        + valid_seg2
+    )
+    op_ok = peer_omnibuf_pb.OpaquePeerUpdate(valid_split)
+    loc = op_ok.opaque_location()
+    assert loc is not None
+    assert loc.get_city() == "Berlin"
+    assert loc.get_rack() == 7
+    raw_sub = omnibuf.opaque_get_submsg_slice(valid_split, 9)
+    assert raw_sub == valid_seg1 + valid_seg2

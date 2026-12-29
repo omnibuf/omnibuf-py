@@ -958,8 +958,9 @@ fn validate_value_no_py(
     }
 }
 
-/// Validates an unreferenced/unknown field value per Spec section 7 (`WIRE_STRING` skipped by byte
-/// length, containers recursively checked up to `MAX_NESTING_DEPTH`, `WIRE_EXTENDED` >= 1 byte).
+/// Validates an unreferenced/unknown or wire-type-mismatched field value strictly, including
+/// UTF-8 validation on every `WIRE_STRING`, recursive container checks up to `MAX_NESTING_DEPTH`,
+/// and `WIRE_EXTENDED` >= 1 byte.
 #[inline]
 pub(crate) fn validate_unknown_value(
     py: Python<'_>,
@@ -968,7 +969,7 @@ pub(crate) fn validate_unknown_value(
     wire_type: u8,
     depth: usize,
 ) -> PyResult<usize> {
-    validate_value_py_impl(Some(py), data, pos, wire_type, depth, false)
+    validate_value_py_impl(Some(py), data, pos, wire_type, depth, true)
 }
 
 /// Validates a field value strictly (including `WIRE_STRING` UTF-8 validation).

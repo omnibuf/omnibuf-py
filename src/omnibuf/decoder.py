@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import TypeVar
 
 from .wire import (
+    DEFAULT_MAX_ELEMENTS,
     MAX_CONTAINER_DEPTH,
     MAX_FIELD_NUMBER,
     WIRE_BOOL_FALSE,
@@ -46,10 +47,39 @@ _F64_UNPACK = struct.Struct("<d").unpack_from
 _T = TypeVar("_T")
 
 
+class ElementBudget:
+    """Cumulative container element budget shared across nested Decoder instances."""
+
+    __slots__ = ("_limit", "_used")
+
+    def __init__(self, limit: int = DEFAULT_MAX_ELEMENTS) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise OmniBufDecodeError(
+                f"omnibuf: max_elements must be a non-negative int, got {limit!r}"
+            )
+        self._limit = limit
+        self._used = 0
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    def consume(self, count: int) -> None:
+        self._used += count
+        if self._used > self._limit:
+            raise OmniBufDecodeError(
+                f"omnibuf: container element count exceeds max_elements budget ({self._limit})"
+            )
+
+
 class Decoder:
     """Streaming cursor over an OmniBuf v1 DRAFT-1 byte buffer with strict structural validation."""
 
-    __slots__ = ("_mv", "_pos", "_end", "_depth", "_max_depth")
+    __slots__ = ("_mv", "_pos", "_end", "_depth", "_max_depth", "_budget")
 
     def __init__(
         self,
@@ -59,6 +89,8 @@ class Decoder:
         end: int | None = None,
         depth: int = 0,
         max_depth: int = MAX_CONTAINER_DEPTH,
+        max_elements: int = DEFAULT_MAX_ELEMENTS,
+        _budget: ElementBudget | None = None,
     ) -> None:
         mv = memoryview(data)
         limit = len(mv) if end is None else end
@@ -71,6 +103,11 @@ class Decoder:
         self._end = limit
         self._depth = depth
         self._max_depth = max_depth
+        self._budget = _budget if _budget is not None else ElementBudget(max_elements)
+
+    @property
+    def max_elements(self) -> int:
+        return self._budget.limit
 
     @property
     def pos(self) -> int:
@@ -239,6 +276,7 @@ class Decoder:
             end=len(body),
             depth=self._depth + 1,
             max_depth=self._max_depth,
+            _budget=self._budget,
         )
 
     def read_array_decoder(self) -> tuple[int, int, Decoder]:
@@ -251,12 +289,14 @@ class Decoder:
         elem_wt, count, elem_pos, ok = parse_array_header(body)
         if not ok:
             raise OmniBufDecodeError("omnibuf: invalid WireArray header")
+        self._budget.consume(count)
         sub = Decoder(
             body,
             pos=elem_pos,
             end=len(body),
             depth=self._depth + 1,
             max_depth=self._max_depth,
+            _budget=self._budget,
         )
         return elem_wt, count, sub
 
@@ -270,12 +310,14 @@ class Decoder:
         key_wt, val_wt, count, entry_pos, ok = parse_map_header(body)
         if not ok:
             raise OmniBufDecodeError("omnibuf: invalid WireMap header")
+        self._budget.consume(count)
         sub = Decoder(
             body,
             pos=entry_pos,
             end=len(body),
             depth=self._depth + 1,
             max_depth=self._max_depth,
+            _budget=self._budget,
         )
         return key_wt, val_wt, count, sub
 
@@ -442,4 +484,4 @@ class Decoder:
         return out
 
 
-__all__ = ["Decoder"]
+__all__ = ["Decoder", "ElementBudget"]

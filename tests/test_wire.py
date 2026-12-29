@@ -263,7 +263,7 @@ def test_unknown_wire_string_invalid_utf8_rejected() -> None:
         unmarshal_proto(bad_str_field, descriptor_pb2.FileDescriptorProto)
 
 
-def test_fixed_width_wire_array_rejects_trailing_bytes_and_unknown_string_skips_by_length() -> None:
+def test_fixed_width_wire_array_and_unknown_or_mismatched_bad_utf8_rejected() -> None:
     for elem_wt, elem_bytes in (
         (WIRE_BOOL_FALSE, b"\x01"),
         (WIRE_FIXED32, b"\x01\x02\x03\x04"),
@@ -277,14 +277,37 @@ def test_fixed_width_wire_array_rejects_trailing_bytes_and_unknown_string_skips_
         with pytest.raises(OmniBufDecodeError):
             peer_omnibuf_pb.unmarshal_peer_update(pkt)
 
-    # Spec §7: Unreferenced unknown WIRE_STRING skips by byte length in schema-aware decode,
-    # whereas schema-less decode_blind validates UTF-8 on every string field!
+    bad_str_val = encode_varint(2) + b"\xff\xfe"
+
+    # Unknown top-level WIRE_STRING with invalid UTF-8
     tag_bytes = encode_tag(99, WIRE_STRING)
-    unknown_bad_utf8 = tag_bytes + encode_varint(2) + b"\xff\xfe"
-    assert validate_value(memoryview(unknown_bad_utf8), len(tag_bytes), WIRE_STRING, 0) == len(
-        unknown_bad_utf8
-    )
-    dec_peer = peer_omnibuf_pb.unmarshal_peer_update(unknown_bad_utf8)
-    assert dec_peer.asn == 0
+    unknown_bad_utf8 = tag_bytes + bad_str_val
+    with pytest.raises(OmniBufDecodeError):
+        validate_value(memoryview(unknown_bad_utf8), len(tag_bytes), WIRE_STRING, 0)
+    with pytest.raises(OmniBufDecodeError):
+        peer_omnibuf_pb.unmarshal_peer_update(unknown_bad_utf8)
     with pytest.raises(OmniBufDecodeError):
         omnibuf.decode_blind(unknown_bad_utf8)
+    dec = omnibuf.Decoder(unknown_bad_utf8)
+    tag = dec.read_tag()
+    assert tag == (99, WIRE_STRING)
+    with pytest.raises(OmniBufDecodeError):
+        dec.skip_field(tag[0], tag[1])
+
+    # Unknown WireArray<WireString>, unknown WireSubMsg, and mismatched known field #1 (asn)
+    arr_body = bytes([WIRE_STRING]) + encode_varint(1) + bad_str_val
+    unknown_arr_bad_utf8 = encode_tag(99, WIRE_ARRAY) + encode_varint(len(arr_body)) + arr_body
+    sub_body = encode_tag(1, WIRE_STRING) + bad_str_val
+    unknown_sub_bad_utf8 = encode_tag(99, WIRE_SUB_MSG) + encode_varint(len(sub_body)) + sub_body
+    mismatched_known_bad_utf8 = encode_tag(1, WIRE_STRING) + bad_str_val
+
+    for bad_pkt in (unknown_arr_bad_utf8, unknown_sub_bad_utf8, mismatched_known_bad_utf8):
+        with pytest.raises(OmniBufDecodeError):
+            peer_omnibuf_pb.unmarshal_peer_update(bad_pkt)
+        with pytest.raises(OmniBufDecodeError):
+            omnibuf.unmarshal(bad_pkt, peer_omnibuf_pb.PeerUpdate)
+        dec_bad = omnibuf.Decoder(bad_pkt)
+        t = dec_bad.read_tag()
+        assert t is not None
+        with pytest.raises(OmniBufDecodeError):
+            dec_bad.skip_field(t[0], t[1])
