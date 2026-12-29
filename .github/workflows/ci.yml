@@ -30,11 +30,13 @@ jobs:
       - name: Sync uv environment and build PyO3 extension
         run: just install
 
+      - name: Install Go for conformance-runner
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+
       - name: Install conformance-runner
-        run: |
-          mise use -g go@1.27
-          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        run: go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
 
       - name: Run full CI suite
         run: just ci
