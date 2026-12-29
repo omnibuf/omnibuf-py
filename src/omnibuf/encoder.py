@@ -1,4 +1,4 @@
-"""Single-pass OmniBuf v1 DRAFT-1 binary Encoder with dynamic container length backpatching."""
+"""Single-pass OmniBuf v1 binary Encoder with dynamic container length backpatching."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ class _ContainerFrame:
 
 
 class Encoder:
-    """Single-pass OmniBuf v1 DRAFT-1 writer backed by a growable bytearray and container stack."""
+    """Single-pass OmniBuf v1 writer backed by a growable bytearray and container stack."""
 
     __slots__ = ("_buf", "_frames")
 
