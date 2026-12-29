@@ -99,16 +99,10 @@ jobs:
           path: dist
 
   macos:
-    name: Wheels (macOS ${{ matrix.platform.target }})
+    name: Wheels (macOS universal2)
     needs: verify
-    runs-on: ${{ matrix.platform.runner }}
-    strategy:
-      matrix:
-        platform:
-          - runner: macos-15-intel
-            target: x86_64
-          - runner: macos-latest
-            target: aarch64
+    timeout-minutes: 35
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -118,14 +112,14 @@ jobs:
             3.12
             3.13
             3.14
-      - name: Build macOS wheels
+      - name: Build macOS universal2 wheels
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.platform.target }}
+          target: universal2-apple-darwin
           args: --release --out dist --find-interpreter
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-${{ matrix.platform.target }}
+          name: wheels-macos-universal2
           path: dist
 
   windows:
