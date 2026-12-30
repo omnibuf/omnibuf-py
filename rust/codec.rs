@@ -518,6 +518,1694 @@ fn parse_array_header_fast(body: &[u8]) -> Option<(u8, usize, usize)> {
     Some((elem_wt, count, 1 + w))
 }
 
+#[cfg(all(
+    target_endian = "little",
+    not(any(Py_GIL_DISABLED, PyPy, GraalPy, Py_LIMITED_API, Py_3_15))
+))]
+#[inline(always)]
+unsafe fn py_unicode_compact_ascii(ptr: *mut ffi::PyObject) -> Option<(*const u8, usize)> {
+    // SAFETY: Caller holds the GIL and verified `PyUnicode_CheckExact(ptr) != 0`.
+    // In CPython 3.11..=3.14 (non-free-threaded, little-endian), `PyASCIIObject.state`
+    // has `compact` at bit 5 (0x20) and `ascii` at bit 6 (0x40), and compact ASCII
+    // bytes immediately follow `PyASCIIObject`.
+    unsafe {
+        let ascii = ptr.cast::<ffi::PyASCIIObject>();
+        if ((*ascii).state & 0x60) == 0x60 {
+            let len = (*ascii).length as usize;
+            let data = ascii.add(1).cast::<u8>();
+            Some((data, len))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(all(
+    not(target_endian = "little"),
+    not(any(Py_GIL_DISABLED, PyPy, GraalPy, Py_LIMITED_API, Py_3_14))
+))]
+#[inline(always)]
+unsafe fn py_unicode_compact_ascii(ptr: *mut ffi::PyObject) -> Option<(*const u8, usize)> {
+    // SAFETY: Caller holds the GIL and verified `PyUnicode_CheckExact(ptr) != 0`.
+    unsafe {
+        if ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 {
+            let len = ffi::PyUnicode_GET_LENGTH(ptr) as usize;
+            let data = ffi::PyUnicode_1BYTE_DATA(ptr);
+            Some((data, len))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(
+    Py_GIL_DISABLED,
+    PyPy,
+    GraalPy,
+    Py_LIMITED_API,
+    Py_3_15,
+    all(not(target_endian = "little"), Py_3_14)
+))]
+#[inline(always)]
+unsafe fn py_unicode_compact_ascii(_ptr: *mut ffi::PyObject) -> Option<(*const u8, usize)> {
+    None
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn py_unicode_as_utf8_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    field_name: &str,
+) -> PyResult<(*const u8, usize)> {
+    // SAFETY: Caller holds the GIL (`py`) and `ptr` is a valid `PyObject*`.
+    unsafe {
+        let mut size: ffi::Py_ssize_t = 0;
+        let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size);
+        if utf8_ptr.is_null() {
+            let err = PyErr::fetch(py);
+            return Err(encode_err(
+                py,
+                format!("omnibuf: invalid UTF-8 in field {field_name}: {err}"),
+            ));
+        }
+        Ok((utf8_ptr.cast::<u8>(), size as usize))
+    }
+}
+
+#[inline(always)]
+unsafe fn py_unicode_exact_utf8(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    field_name: &str,
+) -> PyResult<(*const u8, usize)> {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyUnicode_CheckExact(ptr) != 0`.
+    unsafe {
+        if let Some(pair) = py_unicode_compact_ascii(ptr) {
+            return Ok(pair);
+        }
+        py_unicode_as_utf8_slow(py, ptr, field_name)
+    }
+}
+
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+))]
+#[repr(C)]
+struct PyLongHeader312 {
+    ob_base: ffi::PyObject,
+    lv_tag: usize,
+    ob_digit0: u32,
+}
+
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+))]
+const _: () = {
+    assert!(core::mem::size_of::<ffi::PyObject>() == 16);
+    assert!(core::mem::offset_of!(PyLongHeader312, lv_tag) == 16);
+    assert!(core::mem::offset_of!(PyLongHeader312, ob_digit0) == 24);
+};
+
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+))]
+#[inline(always)]
+unsafe fn py_long_fast_i64(ptr: *mut ffi::PyObject) -> Option<i64> {
+    // SAFETY: Caller holds the GIL and verified `PyLong_CheckExact(ptr) != 0`.
+    // In CPython 3.12..=3.14 (64-bit, non-free-threaded, 30-bit digits),
+    // `lv_tag = (ndigits << 3) | flags_and_sign` with `sign = lv_tag & 3`
+    // (0 = positive, 1 = zero, 2 = negative) and 30-bit `u32` limbs in `ob_digit`.
+    unsafe {
+        let hdr = ptr.cast::<PyLongHeader312>();
+        let tag = (*hdr).lv_tag;
+        let ndigits = tag >> 3;
+        if ndigits == 1 {
+            let d0 = i64::from((*hdr).ob_digit0);
+            return Some(if (tag & 2) == 0 { d0 } else { -d0 });
+        }
+        if ndigits == 0 {
+            return Some(0);
+        }
+        if ndigits == 2 {
+            let d0 = u64::from((*hdr).ob_digit0);
+            let d1 = u64::from(*core::ptr::addr_of!((*hdr).ob_digit0).add(1));
+            let mag = (d0 | (d1 << 30)) as i64;
+            return Some(if (tag & 2) == 0 { mag } else { -mag });
+        }
+        None
+    }
+}
+
+#[cfg(not(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+)))]
+#[inline(always)]
+unsafe fn py_long_fast_i64(_ptr: *mut ffi::PyObject) -> Option<i64> {
+    None
+}
+
+#[cfg(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+))]
+#[inline(always)]
+unsafe fn py_long_fast_u64(ptr: *mut ffi::PyObject) -> Option<u64> {
+    // SAFETY: Caller holds the GIL and verified `PyLong_CheckExact(ptr) != 0`.
+    unsafe {
+        let hdr = ptr.cast::<PyLongHeader312>();
+        let tag = (*hdr).lv_tag;
+        let sign = tag & 3;
+        if sign == 0 {
+            let ndigits = tag >> 3;
+            if ndigits == 1 {
+                return Some(u64::from((*hdr).ob_digit0));
+            }
+            if ndigits == 2 {
+                let d0 = u64::from((*hdr).ob_digit0);
+                let d1 = u64::from(*core::ptr::addr_of!((*hdr).ob_digit0).add(1));
+                return Some(d0 | (d1 << 30));
+            }
+            return None;
+        }
+        if sign == 1 {
+            return Some(0);
+        }
+        None
+    }
+}
+
+#[cfg(not(all(
+    Py_3_12,
+    not(any(Py_3_15, Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED)),
+    target_pointer_width = "64"
+)))]
+#[inline(always)]
+unsafe fn py_long_fast_u64(_ptr: *mut ffi::PyObject) -> Option<u64> {
+    None
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn extract_exact_long_i64_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    inner: &CodecInner,
+    field_idx: u16,
+) -> PyResult<i64> {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyLong_CheckExact(ptr) != 0`.
+    unsafe {
+        let mut overflow: std::os::raw::c_int = 0;
+        let v = ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
+        if overflow != 0 {
+            let name = &inner.fields[usize::from(field_idx)].wire_name;
+            return Err(encode_err(
+                py,
+                format!("omnibuf: field {name} integer out of range"),
+            ));
+        }
+        Ok(v)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn extract_exact_long_u64_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    inner: &CodecInner,
+    field_idx: u16,
+) -> PyResult<u64> {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyLong_CheckExact(ptr) != 0`.
+    unsafe {
+        let mut overflow: std::os::raw::c_int = 0;
+        let v = ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
+        if overflow == 0 && v >= 0 {
+            return Ok(v as u64);
+        }
+        if overflow > 0 {
+            let u = ffi::PyLong_AsUnsignedLongLong(ptr);
+            if u == u64::MAX && !ffi::PyErr_Occurred().is_null() {
+                ffi::PyErr_Clear();
+            } else {
+                return Ok(u);
+            }
+        }
+        let name = &inner.fields[usize::from(field_idx)].wire_name;
+        Err(encode_err(
+            py,
+            format!("omnibuf: field {name} uint64 out of range"),
+        ))
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_bytes_fast(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `src` is valid for `len` bytes, `dst` is writable for `len` bytes, and they do not overlap.
+    unsafe {
+        if len <= 64 {
+            if len >= 16 {
+                if len <= 32 {
+                    let a = core::ptr::read_unaligned(src.cast::<u128>());
+                    let b = core::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
+                    core::ptr::write_unaligned(dst.cast::<u128>(), a);
+                    core::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), b);
+                    return;
+                }
+                let last = len - 16;
+                let mut off = 0usize;
+                while off < last {
+                    let v = core::ptr::read_unaligned(src.add(off).cast::<u128>());
+                    core::ptr::write_unaligned(dst.add(off).cast::<u128>(), v);
+                    off += 16;
+                }
+                let v = core::ptr::read_unaligned(src.add(last).cast::<u128>());
+                core::ptr::write_unaligned(dst.add(last).cast::<u128>(), v);
+                return;
+            }
+            if len >= 8 {
+                let a = core::ptr::read_unaligned(src.cast::<u64>());
+                let b = core::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
+                core::ptr::write_unaligned(dst.cast::<u64>(), a);
+                core::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), b);
+                return;
+            }
+            if len >= 4 {
+                let a = core::ptr::read_unaligned(src.cast::<u32>());
+                let b = core::ptr::read_unaligned(src.add(len - 4).cast::<u32>());
+                core::ptr::write_unaligned(dst.cast::<u32>(), a);
+                core::ptr::write_unaligned(dst.add(len - 4).cast::<u32>(), b);
+                return;
+            }
+            if len >= 2 {
+                let a = core::ptr::read_unaligned(src.cast::<u16>());
+                let b = core::ptr::read_unaligned(src.add(len - 2).cast::<u16>());
+                core::ptr::write_unaligned(dst.cast::<u16>(), a);
+                core::ptr::write_unaligned(dst.add(len - 2).cast::<u16>(), b);
+                return;
+            }
+            if len == 1 {
+                *dst = *src;
+            }
+            return;
+        }
+        core::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
+const REV_STACK_CAP: usize = 4096;
+
+struct RevBuf {
+    base: *mut u8,
+    cur: *mut u8,
+    end: *mut u8,
+    heap: Vec<u8>,
+}
+
+impl RevBuf {
+    #[inline(always)]
+    unsafe fn new_on_stack(stack: &mut [core::mem::MaybeUninit<u8>; REV_STACK_CAP]) -> Self {
+        let base = stack.as_mut_ptr().cast::<u8>();
+        // SAFETY: `stack` has length `REV_STACK_CAP`.
+        let end = unsafe { base.add(REV_STACK_CAP) };
+        Self {
+            base,
+            cur: end,
+            end,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn written(&self) -> usize {
+        (self.end as usize).wrapping_sub(self.cur as usize)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold(&mut self, need: usize) -> bool {
+        let used = self.written();
+        let Some(min_cap) = used.checked_add(need).and_then(|n| n.checked_add(256)) else {
+            return false;
+        };
+        let cur_cap = (self.end as usize).wrapping_sub(self.base as usize);
+        let target_cap = min_cap
+            .max(cur_cap.saturating_mul(2))
+            .max(65_536)
+            .checked_next_power_of_two()
+            .unwrap_or(min_cap);
+        let mut new_vec = Vec::<u8>::new();
+        if new_vec.try_reserve_exact(target_cap).is_err() {
+            return false;
+        }
+        let old_heap = core::mem::replace(&mut self.heap, new_vec);
+        let new_base = self.heap.as_mut_ptr();
+        let new_cap = self.heap.capacity();
+        // SAFETY: `self.heap` has capacity `new_cap >= used + need`; `self.cur` points to `used` valid initialized bytes within either the stack buffer or `old_heap`.
+        unsafe {
+            let new_end = new_base.add(new_cap);
+            let new_cur = new_end.sub(used);
+            if used > 0 {
+                core::ptr::copy_nonoverlapping(self.cur, new_cur, used);
+            }
+            self.base = new_base;
+            self.cur = new_cur;
+            self.end = new_end;
+        }
+        drop(old_heap);
+        true
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        let len = self.written();
+        if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `[self.cur .. self.end)` holds `len` initialized bytes in the active buffer.
+            unsafe { core::slice::from_raw_parts(self.cur, len) }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn put_varint_rev(cur: &mut *mut u8, v: u64) {
+    // SAFETY: Caller guarantees at least 9 bytes available below `*cur`.
+    unsafe {
+        if v <= 127 {
+            let p = (*cur).sub(1);
+            *p = ((v as u8) << 1) | 1;
+            *cur = p;
+        } else if v <= 16_383 {
+            let p = (*cur).sub(2);
+            let u = (((v as u16) << 2) | 2).to_le();
+            core::ptr::write_unaligned(p.cast::<u16>(), u);
+            *cur = p;
+        } else if v <= 536_870_911 {
+            let p = (*cur).sub(4);
+            let u = (((v as u32) << 3) | 4).to_le();
+            core::ptr::write_unaligned(p.cast::<u32>(), u);
+            *cur = p;
+        } else {
+            let p = (*cur).sub(9);
+            *p = 0x00;
+            core::ptr::write_unaligned(p.add(1).cast::<u64>(), v.to_le());
+            *cur = p;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn put_container_len_rev(cur: &mut *mut u8, sub_len: usize) {
+    // SAFETY: Caller guarantees at least 9 bytes available below `*cur`.
+    unsafe {
+        if sub_len <= 16_383 {
+            let p = (*cur).sub(2);
+            let u = (((sub_len as u16) << 2) | 2).to_le();
+            core::ptr::write_unaligned(p.cast::<u16>(), u);
+            *cur = p;
+        } else if sub_len <= 536_870_911 {
+            let p = (*cur).sub(4);
+            let u = (((sub_len as u32) << 3) | 4).to_le();
+            core::ptr::write_unaligned(p.cast::<u32>(), u);
+            *cur = p;
+        } else {
+            let p = (*cur).sub(9);
+            *p = 0x00;
+            core::ptr::write_unaligned(p.add(1).cast::<u64>(), (sub_len as u64).to_le());
+            *cur = p;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn put_container_len_fwd(ptr: *mut u8, sub_len: usize) -> usize {
+    // SAFETY: Caller guarantees at least 9 bytes writable at `ptr`.
+    unsafe {
+        if sub_len <= 16_383 {
+            let u = (((sub_len as u16) << 2) | 2).to_le();
+            core::ptr::write_unaligned(ptr.cast::<u16>(), u);
+            2
+        } else if sub_len <= 536_870_911 {
+            let u = (((sub_len as u32) << 3) | 4).to_le();
+            core::ptr::write_unaligned(ptr.cast::<u32>(), u);
+            4
+        } else {
+            *ptr = 0x00;
+            core::ptr::write_unaligned(ptr.add(1).cast::<u64>(), (sub_len as u64).to_le());
+            9
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn put_tag_u32_rev(cur: &mut *mut u8, tag_hi_le: u32, tag_len: u8) {
+    // SAFETY: Caller guarantees at least 4 bytes available below `*cur`.
+    // `tag_hi_le` stores the `tag_len` wire bytes right-aligned in the top bytes of the LE u32,
+    // so writing 4 bytes at `cur - 4` places the exact tag at `[cur - tag_len .. cur)` branchlessly.
+    unsafe {
+        core::ptr::write_unaligned((*cur).sub(4).cast::<u32>(), tag_hi_le.to_le());
+        *cur = (*cur).sub(usize::from(tag_len));
+    }
+}
+
+#[inline(always)]
+unsafe fn put_fixed4_rev(cur: &mut *mut u8, val: [u8; 4]) {
+    // SAFETY: Caller guarantees at least 4 bytes available below `*cur`.
+    unsafe {
+        let p = (*cur).sub(4);
+        core::ptr::write_unaligned(p.cast::<[u8; 4]>(), val);
+        *cur = p;
+    }
+}
+
+#[inline(always)]
+unsafe fn put_fixed8_rev(cur: &mut *mut u8, val: [u8; 8]) {
+    // SAFETY: Caller guarantees at least 8 bytes available below `*cur`.
+    unsafe {
+        let p = (*cur).sub(8);
+        core::ptr::write_unaligned(p.cast::<[u8; 8]>(), val);
+        *cur = p;
+    }
+}
+
+const FAST_ENC_OK: i32 = 0;
+const FAST_ENC_FALLBACK: i32 = 1;
+const FAST_ENC_ERR: i32 = -1;
+
+#[cold]
+#[inline(never)]
+fn get_const_default_ptr(inner: &CodecInner, field_idx: u16) -> *mut ffi::PyObject {
+    match &inner.fields[usize::from(field_idx)].default_plan {
+        DefaultPlan::Const(c) => c.as_ptr(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn set_field_range_err(py: Python<'_>, inner: &CodecInner, field_idx: u16, detail: &str) -> i32 {
+    let name = &inner.fields[usize::from(field_idx)].wire_name;
+    encode_err(py, format!("omnibuf: field {name} {detail}")).restore(py);
+    FAST_ENC_ERR
+}
+
+#[cold]
+#[inline(never)]
+fn set_alloc_err(py: Python<'_>) -> i32 {
+    encode_err(py, "omnibuf: allocation failed").restore(py);
+    FAST_ENC_ERR
+}
+
+#[cold]
+#[inline(never)]
+fn set_depth_err(py: Python<'_>, depth: usize, is_array: bool) -> i32 {
+    let msg = if is_array {
+        format!("omnibuf: array nesting depth {depth} exceeds limit {MAX_NESTING_DEPTH}")
+    } else {
+        format!("omnibuf: nesting depth {depth} exceeds limit {MAX_NESTING_DEPTH}")
+    };
+    encode_err(py, msg).restore(py);
+    FAST_ENC_ERR
+}
+
+#[cold]
+#[inline(never)]
+fn rev_grow_or_err(py: Python<'_>, rev: &mut RevBuf, cur: *mut u8, need: usize) -> bool {
+    rev.cur = cur;
+    if !rev.grow_cold(need) {
+        encode_err(py, "omnibuf: allocation failed").restore(py);
+        return false;
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn py_unicode_as_utf8_raw_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    inner: &CodecInner,
+    field_idx: u16,
+    out_len: &mut usize,
+) -> *const u8 {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyUnicode_CheckExact(ptr) != 0`.
+    unsafe {
+        let mut size: ffi::Py_ssize_t = 0;
+        let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size);
+        if utf8_ptr.is_null() {
+            let err = PyErr::fetch(py);
+            let name = &inner.fields[usize::from(field_idx)].wire_name;
+            encode_err(py, format!("omnibuf: invalid UTF-8 in field {name}: {err}")).restore(py);
+            return core::ptr::null();
+        }
+        *out_len = size as usize;
+        utf8_ptr.cast::<u8>()
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn extract_exact_long_u64_raw_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    inner: &CodecInner,
+    field_idx: u16,
+    out: &mut u64,
+) -> bool {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyLong_CheckExact(ptr) != 0`.
+    unsafe {
+        match extract_exact_long_u64_slow(py, ptr, inner, field_idx) {
+            Ok(v) => {
+                *out = v;
+                true
+            }
+            Err(e) => {
+                e.restore(py);
+                false
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn extract_exact_long_i64_raw_slow(
+    py: Python<'_>,
+    ptr: *mut ffi::PyObject,
+    inner: &CodecInner,
+    field_idx: u16,
+    out: &mut i64,
+) -> bool {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyLong_CheckExact(ptr) != 0`.
+    unsafe {
+        match extract_exact_long_i64_slow(py, ptr, inner, field_idx) {
+            Ok(v) => {
+                *out = v;
+                true
+            }
+            Err(e) => {
+                e.restore(py);
+                false
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn write_long_string_tagged_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    fef: &FastEncodeField,
+    src_ptr: *const u8,
+    blen: usize,
+) -> i32 {
+    // SAFETY: Caller holds the GIL (`py`) and `src_ptr` is valid for `blen` bytes.
+    unsafe {
+        let Some(need) = blen
+            .checked_add(13)
+            .and_then(|x| x.checked_add(usize::from(inner.fast_scalar_budget)))
+        else {
+            return set_field_range_err(py, inner, fef.field_idx, "buffer size overflow");
+        };
+        if (rev.cur as usize).wrapping_sub(rev.base as usize) < need && !rev.grow_cold(need) {
+            return set_alloc_err(py);
+        }
+        let mut cur = rev.cur.sub(blen);
+        core::ptr::copy_nonoverlapping(src_ptr, cur, blen);
+        put_varint_rev(&mut cur, blen as u64);
+        put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn write_long_string_elem_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    field_idx: u16,
+    src_ptr: *const u8,
+    blen: usize,
+) -> i32 {
+    // SAFETY: Caller holds the GIL (`py`) and `src_ptr` is valid for `blen` bytes.
+    unsafe {
+        let Some(need) = blen.checked_add(9) else {
+            return set_field_range_err(py, inner, field_idx, "buffer size overflow");
+        };
+        if (rev.cur as usize).wrapping_sub(rev.base as usize) < need && !rev.grow_cold(need) {
+            return set_alloc_err(py);
+        }
+        let mut cur = rev.cur.sub(blen);
+        core::ptr::copy_nonoverlapping(src_ptr, cur, blen);
+        put_varint_rev(&mut cur, blen as u64);
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn encode_fast_array_scalar_rev_other(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    fef: &FastEncodeField,
+    list_ptr: *mut ffi::PyObject,
+    n: usize,
+) -> i32 {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyList_CheckExact(list_ptr) != 0`.
+    unsafe {
+        let mut cur = rev.cur;
+        let mut base = rev.base;
+
+        macro_rules! ensure_rev {
+            ($need:expr) => {{
+                let need: usize = $need;
+                if (cur as usize).wrapping_sub(base as usize) < need {
+                    if !rev_grow_or_err(py, rev, cur, need) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+            }};
+        }
+
+        match fef.elem_kind {
+            ScalarKind::Uint64 => {
+                let Some(need) = n.checked_mul(9).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(item_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    put_varint_rev(&mut cur, u);
+                }
+            }
+            ScalarKind::Sint32 | ScalarKind::Enum => {
+                let Some(need) = n.checked_mul(9).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut v = 0i64;
+                    if let Some(x) = py_long_fast_i64(item_ptr) {
+                        v = x;
+                    } else if !extract_exact_long_i64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut v,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    let Ok(v32) = i32::try_from(v) else {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "32-bit signed out of range",
+                        );
+                    };
+                    let zz32 = u64::from(((v32 << 1) ^ (v32 >> 31)) as u32);
+                    put_varint_rev(&mut cur, zz32);
+                }
+            }
+            ScalarKind::Sint64 => {
+                let Some(need) = n.checked_mul(9).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut v = 0i64;
+                    if let Some(x) = py_long_fast_i64(item_ptr) {
+                        v = x;
+                    } else if !extract_exact_long_i64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut v,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    put_varint_rev(&mut cur, encode_zigzag(v));
+                }
+            }
+            ScalarKind::Bool => {
+                let Some(need) = n.checked_add(23) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let true_ptr = ffi::Py_True();
+                let false_ptr = ffi::Py_False();
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    let b = if item_ptr == true_ptr {
+                        1u8
+                    } else if item_ptr == false_ptr {
+                        0u8
+                    } else {
+                        return FAST_ENC_FALLBACK;
+                    };
+                    cur = cur.sub(1);
+                    *cur = b;
+                }
+            }
+            ScalarKind::Fixed32 => {
+                let Some(need) = n.checked_mul(4).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(item_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    let Ok(u32_val) = u32::try_from(u) else {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "fixed32 out of range",
+                        );
+                    };
+                    put_fixed4_rev(&mut cur, u32_val.to_le_bytes());
+                }
+            }
+            ScalarKind::Sfixed32 => {
+                let Some(need) = n.checked_mul(4).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut v = 0i64;
+                    if let Some(x) = py_long_fast_i64(item_ptr) {
+                        v = x;
+                    } else if !extract_exact_long_i64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut v,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    let Ok(i32_val) = i32::try_from(v) else {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "sfixed32 out of range",
+                        );
+                    };
+                    put_fixed4_rev(&mut cur, i32_val.to_le_bytes());
+                }
+            }
+            ScalarKind::Fixed64 => {
+                let Some(need) = n.checked_mul(8).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(item_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    put_fixed8_rev(&mut cur, u.to_le_bytes());
+                }
+            }
+            ScalarKind::Sfixed64 => {
+                let Some(need) = n.checked_mul(8).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut v = 0i64;
+                    if let Some(x) = py_long_fast_i64(item_ptr) {
+                        v = x;
+                    } else if !extract_exact_long_i64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut v,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    put_fixed8_rev(&mut cur, v.to_le_bytes());
+                }
+            }
+            ScalarKind::Float32 => {
+                let Some(need) = n.checked_mul(4).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyFloat_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let v = ffi::PyFloat_AS_DOUBLE(item_ptr);
+                    let f = v as f32;
+                    if v.is_finite() && !f.is_finite() {
+                        return set_field_range_err(py, inner, fef.field_idx, "float32 overflow");
+                    }
+                    put_fixed4_rev(&mut cur, f.to_bits().to_le_bytes());
+                }
+            }
+            ScalarKind::Float64 => {
+                let Some(need) = n.checked_mul(8).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                ensure_rev!(need);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyFloat_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let v = ffi::PyFloat_AS_DOUBLE(item_ptr);
+                    put_fixed8_rev(&mut cur, v.to_bits().to_le_bytes());
+                }
+            }
+            ScalarKind::Bytes | ScalarKind::BytesAsStr => {
+                let check_utf8 = fef.elem_kind == ScalarKind::BytesAsStr;
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyBytes_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let blen = ffi::PyBytes_Size(item_ptr) as usize;
+                    let src_ptr = if blen == 0 {
+                        core::ptr::NonNull::<u8>::dangling().as_ptr()
+                    } else {
+                        ffi::PyBytes_AS_STRING(item_ptr).cast::<u8>()
+                    };
+                    if check_utf8 && blen > 0 {
+                        let slice = core::slice::from_raw_parts(src_ptr, blen);
+                        if let Err(e) = validate_utf8(slice) {
+                            encode_err(py, e.to_string()).restore(py);
+                            return FAST_ENC_ERR;
+                        }
+                    }
+                    let Some(need) = blen.checked_add(9) else {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "buffer size overflow",
+                        );
+                    };
+                    if (cur as usize).wrapping_sub(base as usize) < need {
+                        if !rev_grow_or_err(py, rev, cur, need) {
+                            return FAST_ENC_ERR;
+                        }
+                        cur = rev.cur;
+                        base = rev.base;
+                    }
+                    if blen > 0 {
+                        cur = cur.sub(blen);
+                        copy_bytes_fast(src_ptr, cur, blen);
+                    }
+                    put_varint_rev(&mut cur, blen as u64);
+                }
+            }
+            ScalarKind::String | ScalarKind::StrAsBytes | ScalarKind::Uint32 => unreachable!(),
+        }
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
+#[inline]
+unsafe fn encode_fast_array_scalar_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    fef: &FastEncodeField,
+    list_ptr: *mut ffi::PyObject,
+) -> i32 {
+    // SAFETY: Caller holds the GIL (`py`) and verified `PyList_CheckExact(list_ptr) != 0`.
+    unsafe {
+        let n = ffi::PyList_GET_SIZE(list_ptr) as usize;
+        let arr_written_before = rev.written();
+        let mut cur = rev.cur;
+        let mut base = rev.base;
+
+        match fef.elem_kind {
+            ScalarKind::String | ScalarKind::StrAsBytes => {
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyUnicode_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let (src_ptr, blen) = if let Some(pair) = py_unicode_compact_ascii(item_ptr) {
+                        pair
+                    } else {
+                        let mut sz = 0usize;
+                        let p = py_unicode_as_utf8_raw_slow(
+                            py,
+                            item_ptr,
+                            inner,
+                            fef.field_idx,
+                            &mut sz,
+                        );
+                        if p.is_null() {
+                            return FAST_ENC_ERR;
+                        }
+                        (p, sz)
+                    };
+                    if blen <= 64 {
+                        let need = blen + 1;
+                        if (cur as usize).wrapping_sub(base as usize) < need {
+                            if !rev_grow_or_err(py, rev, cur, need) {
+                                return FAST_ENC_ERR;
+                            }
+                            cur = rev.cur;
+                            base = rev.base;
+                        }
+                        if blen > 0 {
+                            cur = cur.sub(blen);
+                            copy_bytes_fast(src_ptr, cur, blen);
+                        }
+                        cur = cur.sub(1);
+                        *cur = ((blen as u8) << 1) | 1;
+                    } else {
+                        rev.cur = cur;
+                        let rc = write_long_string_elem_rev(
+                            py,
+                            rev,
+                            inner,
+                            fef.field_idx,
+                            src_ptr,
+                            blen,
+                        );
+                        if rc != FAST_ENC_OK {
+                            return rc;
+                        }
+                        cur = rev.cur;
+                        base = rev.base;
+                    }
+                }
+            }
+            ScalarKind::Uint32 => {
+                let Some(need) = n.checked_mul(9).and_then(|x| x.checked_add(23)) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "array size overflow");
+                };
+                if (cur as usize).wrapping_sub(base as usize) < need {
+                    if !rev_grow_or_err(py, rev, cur, need) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                }
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(item_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        item_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    if u > u64::from(u32::MAX) {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "uint32 out of range",
+                        );
+                    }
+                    put_varint_rev(&mut cur, u);
+                }
+            }
+            _ => {
+                rev.cur = cur;
+                let rc = encode_fast_array_scalar_rev_other(py, rev, inner, fef, list_ptr, n);
+                if rc != FAST_ENC_OK {
+                    return rc;
+                }
+                cur = rev.cur;
+                base = rev.base;
+            }
+        }
+
+        let tail_need = 23usize + usize::from(inner.fast_scalar_budget);
+        if (cur as usize).wrapping_sub(base as usize) < tail_need {
+            if !rev_grow_or_err(py, rev, cur, tail_need) {
+                return FAST_ENC_ERR;
+            }
+            cur = rev.cur;
+        }
+        put_varint_rev(&mut cur, n as u64);
+        cur = cur.sub(1);
+        *cur = fef.elem_wt;
+        let body_len = (rev.end as usize)
+            .wrapping_sub(cur as usize)
+            .wrapping_sub(arr_written_before);
+        put_container_len_rev(&mut cur, body_len);
+        put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn encode_fast_scalar_cold_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    fef: &FastEncodeField,
+    val_ptr: *mut ffi::PyObject,
+) -> i32 {
+    // SAFETY: Caller holds the GIL (`py`) and `val_ptr` is a non-null `PyObject*`.
+    unsafe {
+        let mut cur = rev.cur;
+        let base = rev.base;
+        match fef.kind {
+            FastEncKind::Sint64 => {
+                if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let mut v = 0i64;
+                if let Some(x) = py_long_fast_i64(val_ptr) {
+                    v = x;
+                } else if !extract_exact_long_i64_raw_slow(
+                    py,
+                    val_ptr,
+                    inner,
+                    fef.field_idx,
+                    &mut v,
+                ) {
+                    return FAST_ENC_ERR;
+                }
+                if (cur as usize).wrapping_sub(base as usize) < 13 {
+                    if !rev_grow_or_err(py, rev, cur, 13) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                put_varint_rev(&mut cur, encode_zigzag(v));
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            FastEncKind::Fixed32 => {
+                if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let mut u = 0u64;
+                if let Some(x) = py_long_fast_u64(val_ptr) {
+                    u = x;
+                } else if !extract_exact_long_u64_raw_slow(
+                    py,
+                    val_ptr,
+                    inner,
+                    fef.field_idx,
+                    &mut u,
+                ) {
+                    return FAST_ENC_ERR;
+                }
+                let Ok(u32_val) = u32::try_from(u) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "fixed32 out of range");
+                };
+                if (cur as usize).wrapping_sub(base as usize) < 8 {
+                    if !rev_grow_or_err(py, rev, cur, 8) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                put_fixed4_rev(&mut cur, u32_val.to_le_bytes());
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            FastEncKind::Sfixed32 => {
+                if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let mut v = 0i64;
+                if let Some(x) = py_long_fast_i64(val_ptr) {
+                    v = x;
+                } else if !extract_exact_long_i64_raw_slow(
+                    py,
+                    val_ptr,
+                    inner,
+                    fef.field_idx,
+                    &mut v,
+                ) {
+                    return FAST_ENC_ERR;
+                }
+                let Ok(i32_val) = i32::try_from(v) else {
+                    return set_field_range_err(py, inner, fef.field_idx, "sfixed32 out of range");
+                };
+                if (cur as usize).wrapping_sub(base as usize) < 8 {
+                    if !rev_grow_or_err(py, rev, cur, 8) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                put_fixed4_rev(&mut cur, i32_val.to_le_bytes());
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            FastEncKind::Fixed64 => {
+                if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let mut u = 0u64;
+                if let Some(x) = py_long_fast_u64(val_ptr) {
+                    u = x;
+                } else if !extract_exact_long_u64_raw_slow(
+                    py,
+                    val_ptr,
+                    inner,
+                    fef.field_idx,
+                    &mut u,
+                ) {
+                    return FAST_ENC_ERR;
+                }
+                if (cur as usize).wrapping_sub(base as usize) < 12 {
+                    if !rev_grow_or_err(py, rev, cur, 12) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                put_fixed8_rev(&mut cur, u.to_le_bytes());
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            FastEncKind::Sfixed64 => {
+                if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let mut v = 0i64;
+                if let Some(x) = py_long_fast_i64(val_ptr) {
+                    v = x;
+                } else if !extract_exact_long_i64_raw_slow(
+                    py,
+                    val_ptr,
+                    inner,
+                    fef.field_idx,
+                    &mut v,
+                ) {
+                    return FAST_ENC_ERR;
+                }
+                if (cur as usize).wrapping_sub(base as usize) < 12 {
+                    if !rev_grow_or_err(py, rev, cur, 12) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                put_fixed8_rev(&mut cur, v.to_le_bytes());
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            FastEncKind::Bytes | FastEncKind::BytesAsStr => {
+                if ffi::PyBytes_CheckExact(val_ptr) == 0 {
+                    return FAST_ENC_FALLBACK;
+                }
+                let blen = ffi::PyBytes_Size(val_ptr) as usize;
+                let src_ptr = if blen == 0 {
+                    core::ptr::NonNull::<u8>::dangling().as_ptr()
+                } else {
+                    ffi::PyBytes_AS_STRING(val_ptr).cast::<u8>()
+                };
+                if fef.kind == FastEncKind::BytesAsStr && blen > 0 {
+                    let slice = core::slice::from_raw_parts(src_ptr, blen);
+                    if let Err(e) = validate_utf8(slice) {
+                        encode_err(py, e.to_string()).restore(py);
+                        return FAST_ENC_ERR;
+                    }
+                }
+                let Some(need) = blen
+                    .checked_add(13)
+                    .and_then(|x| x.checked_add(usize::from(inner.fast_scalar_budget)))
+                else {
+                    return set_field_range_err(py, inner, fef.field_idx, "buffer size overflow");
+                };
+                if (cur as usize).wrapping_sub(base as usize) < need {
+                    if !rev_grow_or_err(py, rev, cur, need) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                }
+                if blen > 0 {
+                    cur = cur.sub(blen);
+                    copy_bytes_fast(src_ptr, cur, blen);
+                }
+                put_varint_rev(&mut cur, blen as u64);
+                put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            }
+            _ => unreachable!(),
+        }
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn handle_none_slot_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    fef: &FastEncodeField,
+    depth: usize,
+    out_val: &mut *mut ffi::PyObject,
+) -> i32 {
+    // Returns: 0 = continue (skipped or empty list emitted), 2 = encode `*out_val`,
+    //          FAST_ENC_FALLBACK (1) = fallback, FAST_ENC_ERR (-1) = error set.
+    unsafe {
+        if (fef.flags & FEF_DEFAULT_EMPTY_LIST) != 0 {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return set_depth_err(py, depth + 1, true);
+            }
+            let need = 8usize + usize::from(inner.fast_scalar_budget);
+            if (rev.cur as usize).wrapping_sub(rev.base as usize) < need && !rev.grow_cold(need) {
+                return set_alloc_err(py);
+            }
+            let ew = if fef.kind == FastEncKind::ArraySubMsg {
+                WIRE_SUB_MSG
+            } else {
+                fef.elem_wt
+            };
+            let mut cur = rev.cur.sub(4);
+            core::ptr::write_unaligned(cur.cast::<u16>(), 0x000Au16.to_le());
+            *cur.add(2) = ew;
+            *cur.add(3) = 0x01;
+            put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+            rev.cur = cur;
+            return FAST_ENC_OK;
+        }
+        if (fef.flags & FEF_DEFAULT_CONST) != 0 {
+            let cp = get_const_default_ptr(inner, fef.field_idx);
+            if cp.is_null() || cp == ffi::Py_None() {
+                return FAST_ENC_FALLBACK;
+            }
+            *out_val = cp;
+            return 2;
+        }
+        if (fef.flags & FEF_DEFAULT_PBPY_SKIP) != 0 {
+            return FAST_ENC_OK;
+        }
+        FAST_ENC_FALLBACK
+    }
+}
+
+unsafe fn encode_fast_slots_rev(
+    py: Python<'_>,
+    rev: &mut RevBuf,
+    inner: &CodecInner,
+    obj_ptr: *mut ffi::PyObject,
+    depth: usize,
+) -> i32 {
+    if depth > MAX_NESTING_DEPTH {
+        return set_depth_err(py, depth, false);
+    }
+    // SAFETY: Caller holds the GIL (`py`) and `inner.fast_slot_encode` is true; `Py_IS_TYPE` confirms exact class match before reading verified slot offsets.
+    unsafe {
+        if obj_ptr.is_null() || ffi::Py_IS_TYPE(obj_ptr, inner.cls_ptr) == 0 {
+            return FAST_ENC_FALLBACK;
+        }
+        let none_ptr = ffi::Py_None();
+        let budget = usize::from(inner.fast_scalar_budget);
+        let mut cur = rev.cur;
+        let mut base = rev.base;
+
+        macro_rules! ensure_rev {
+            ($need:expr) => {{
+                let need: usize = $need;
+                if (cur as usize).wrapping_sub(base as usize) < need {
+                    if !rev_grow_or_err(py, rev, cur, need) {
+                        return FAST_ENC_ERR;
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                }
+            }};
+        }
+
+        ensure_rev!(budget);
+
+        for fef in inner.fast_encode_fields.iter() {
+            let mut val_ptr = *obj_ptr
+                .byte_add(usize::from(fef.slot_offset))
+                .cast::<*mut ffi::PyObject>();
+            if val_ptr.is_null() {
+                return FAST_ENC_FALLBACK;
+            }
+            if val_ptr == none_ptr {
+                if (fef.flags & FEF_SKIP_IF_NONE) != 0 {
+                    continue;
+                }
+                rev.cur = cur;
+                let rc = handle_none_slot_rev(py, rev, inner, fef, depth, &mut val_ptr);
+                cur = rev.cur;
+                base = rev.base;
+                if rc == FAST_ENC_OK {
+                    continue;
+                }
+                if rc != 2 {
+                    return rc;
+                }
+            }
+
+            match fef.kind {
+                FastEncKind::Bool => {
+                    let tag_le = if val_ptr == ffi::Py_True() {
+                        fef.tag_le | ((u32::from(fef.tag_len) << 1) << ((4 - fef.tag_len) << 3))
+                    } else if val_ptr == ffi::Py_False() {
+                        fef.tag_le
+                    } else {
+                        return FAST_ENC_FALLBACK;
+                    };
+                    put_tag_u32_rev(&mut cur, tag_le, fef.tag_len);
+                }
+                FastEncKind::Uint32 => {
+                    if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(val_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        val_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    if u > u64::from(u32::MAX) {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "uint32 out of range",
+                        );
+                    }
+                    put_varint_rev(&mut cur, u);
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::Uint64 => {
+                    if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut u = 0u64;
+                    if let Some(v) = py_long_fast_u64(val_ptr) {
+                        u = v;
+                    } else if !extract_exact_long_u64_raw_slow(
+                        py,
+                        val_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut u,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    put_varint_rev(&mut cur, u);
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::Sint32 | FastEncKind::Enum => {
+                    if ffi::PyLong_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let mut v = 0i64;
+                    if let Some(x) = py_long_fast_i64(val_ptr) {
+                        v = x;
+                    } else if !extract_exact_long_i64_raw_slow(
+                        py,
+                        val_ptr,
+                        inner,
+                        fef.field_idx,
+                        &mut v,
+                    ) {
+                        return FAST_ENC_ERR;
+                    }
+                    let Ok(v32) = i32::try_from(v) else {
+                        return set_field_range_err(
+                            py,
+                            inner,
+                            fef.field_idx,
+                            "32-bit signed out of range",
+                        );
+                    };
+                    let zz32 = u64::from(((v32 << 1) ^ (v32 >> 31)) as u32);
+                    put_varint_rev(&mut cur, zz32);
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::Float32 => {
+                    if ffi::PyFloat_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let v = ffi::PyFloat_AS_DOUBLE(val_ptr);
+                    let f = v as f32;
+                    if v.is_finite() && !f.is_finite() {
+                        return set_field_range_err(py, inner, fef.field_idx, "float32 overflow");
+                    }
+                    put_fixed4_rev(&mut cur, f.to_bits().to_le_bytes());
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::Float64 => {
+                    if ffi::PyFloat_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let v = ffi::PyFloat_AS_DOUBLE(val_ptr);
+                    put_fixed8_rev(&mut cur, v.to_bits().to_le_bytes());
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::String => {
+                    if ffi::PyUnicode_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let (src_ptr, blen) = if let Some(pair) = py_unicode_compact_ascii(val_ptr) {
+                        pair
+                    } else {
+                        let mut sz = 0usize;
+                        let p =
+                            py_unicode_as_utf8_raw_slow(py, val_ptr, inner, fef.field_idx, &mut sz);
+                        if p.is_null() {
+                            return FAST_ENC_ERR;
+                        }
+                        (p, sz)
+                    };
+                    if blen <= 64 {
+                        ensure_rev!(blen + 5 + budget);
+                        if blen > 0 {
+                            cur = cur.sub(blen);
+                            copy_bytes_fast(src_ptr, cur, blen);
+                        }
+                        cur = cur.sub(1);
+                        *cur = ((blen as u8) << 1) | 1;
+                        put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                    } else {
+                        rev.cur = cur;
+                        let rc = write_long_string_tagged_rev(py, rev, inner, fef, src_ptr, blen);
+                        if rc != FAST_ENC_OK {
+                            return rc;
+                        }
+                        cur = rev.cur;
+                        base = rev.base;
+                    }
+                }
+                FastEncKind::SubMsg => {
+                    if depth + 1 > MAX_NESTING_DEPTH {
+                        return set_depth_err(py, depth + 1, false);
+                    }
+                    if fef.sub_inner.is_null() {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    rev.cur = cur;
+                    let written_before = rev.written();
+                    let rc = encode_fast_slots_rev(py, rev, &*fef.sub_inner, val_ptr, depth + 1);
+                    if rc != FAST_ENC_OK {
+                        return rc;
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                    let sub_len = (rev.end as usize)
+                        .wrapping_sub(cur as usize)
+                        .wrapping_sub(written_before);
+                    ensure_rev!(13 + budget);
+                    put_container_len_rev(&mut cur, sub_len);
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::ArrayScalar => {
+                    if depth + 1 > MAX_NESTING_DEPTH {
+                        return set_depth_err(py, depth + 1, true);
+                    }
+                    if ffi::PyList_CheckExact(val_ptr) == 0 {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    rev.cur = cur;
+                    let rc = encode_fast_array_scalar_rev(py, rev, inner, fef, val_ptr);
+                    if rc != FAST_ENC_OK {
+                        return rc;
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                }
+                FastEncKind::ArraySubMsg => {
+                    if depth + 1 > MAX_NESTING_DEPTH {
+                        return set_depth_err(py, depth + 1, true);
+                    }
+                    if ffi::PyList_CheckExact(val_ptr) == 0 || fef.sub_inner.is_null() {
+                        return FAST_ENC_FALLBACK;
+                    }
+                    let n = ffi::PyList_GET_SIZE(val_ptr) as usize;
+                    let sub_inner = &*fef.sub_inner;
+                    rev.cur = cur;
+                    let arr_written_before = rev.written();
+                    let mut i = n;
+                    while i > 0 {
+                        i -= 1;
+                        let item_ptr = ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
+                        let elem_written_before = rev.written();
+                        let rc = encode_fast_slots_rev(py, rev, sub_inner, item_ptr, depth + 2);
+                        if rc != FAST_ENC_OK {
+                            return rc;
+                        }
+                        let elem_len = rev.written().wrapping_sub(elem_written_before);
+                        if (rev.cur as usize).wrapping_sub(rev.base as usize) < 9
+                            && !rev.grow_cold(9)
+                        {
+                            return set_alloc_err(py);
+                        }
+                        put_container_len_rev(&mut rev.cur, elem_len);
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                    ensure_rev!(23 + budget);
+                    put_varint_rev(&mut cur, n as u64);
+                    cur = cur.sub(1);
+                    *cur = WIRE_SUB_MSG;
+                    let arr_body_len = (rev.end as usize)
+                        .wrapping_sub(cur as usize)
+                        .wrapping_sub(arr_written_before);
+                    put_container_len_rev(&mut cur, arr_body_len);
+                    put_tag_u32_rev(&mut cur, fef.tag_le, fef.tag_len);
+                }
+                FastEncKind::Sint64
+                | FastEncKind::Fixed32
+                | FastEncKind::Sfixed32
+                | FastEncKind::Fixed64
+                | FastEncKind::Sfixed64
+                | FastEncKind::Bytes
+                | FastEncKind::BytesAsStr => {
+                    rev.cur = cur;
+                    let rc = encode_fast_scalar_cold_rev(py, rev, inner, fef, val_ptr);
+                    if rc != FAST_ENC_OK {
+                        return rc;
+                    }
+                    cur = rev.cur;
+                    base = rev.base;
+                }
+            }
+        }
+        rev.cur = cur;
+        FAST_ENC_OK
+    }
+}
+
 #[inline(always)]
 unsafe fn put_varint_inline(ptr: *mut u8, v: u64) -> usize {
     // SAFETY: Caller guarantees `ptr` is writable for up to 9 bytes.
@@ -538,59 +2226,6 @@ unsafe fn put_varint_inline(ptr: *mut u8, v: u64) -> usize {
             core::ptr::write_unaligned(ptr.add(1).cast::<u64>(), v.to_le());
             9
         }
-    }
-}
-
-#[inline(always)]
-unsafe fn slot_submsg_min_wire_size(
-    cls_ptr: *mut ffi::PyTypeObject,
-    inner: &CodecInner,
-    obj_ptr: *mut ffi::PyObject,
-) -> usize {
-    // SAFETY: Caller holds the GIL; `Py_IS_TYPE(obj_ptr, cls_ptr)` confirms exact class match before reading verified slot offsets.
-    unsafe {
-        if obj_ptr.is_null() || !inner.fast_slot_encode || ffi::Py_IS_TYPE(obj_ptr, cls_ptr) == 0 {
-            return 0;
-        }
-        let mut sz = 0usize;
-        for fp in &inner.fields {
-            if let FieldPlanKind::Scalar { kind, .. } = &fp.kind {
-                match kind {
-                    ScalarKind::String | ScalarKind::StrAsBytes => {
-                        let vp = *obj_ptr
-                            .byte_add(fp.slot_offset)
-                            .cast::<*mut ffi::PyObject>();
-                        if !vp.is_null() && ffi::PyUnicode_CheckExact(vp) != 0 {
-                            sz = sz.saturating_add(ffi::PyUnicode_GET_LENGTH(vp) as usize);
-                        }
-                    }
-                    ScalarKind::Bytes | ScalarKind::BytesAsStr => {
-                        let vp = *obj_ptr
-                            .byte_add(fp.slot_offset)
-                            .cast::<*mut ffi::PyObject>();
-                        if !vp.is_null() && ffi::PyBytes_CheckExact(vp) != 0 {
-                            sz = sz.saturating_add(ffi::PyBytes_Size(vp) as usize);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        sz
-    }
-}
-
-#[inline(always)]
-fn backpatch_container_fast(dst: &mut Vec<u8>, len_pos: usize) {
-    let sub_len = dst.len() - (len_pos + 2);
-    if sub_len <= 16_383 {
-        let u = (((sub_len as u16) << 2) | 2).to_le();
-        // SAFETY: `len_pos + 2 <= dst.len()`, so the 2-byte length placeholder is within the initialized `Vec`.
-        unsafe {
-            core::ptr::write_unaligned(dst.as_mut_ptr().add(len_pos).cast::<u16>(), u);
-        }
-    } else {
-        backpatch_container_len(dst, len_pos);
     }
 }
 
@@ -622,22 +2257,6 @@ fn backpatch_container_len4(dst: &mut Vec<u8>, len_pos: usize) {
 }
 
 #[inline(always)]
-fn write_raw_tag_and_len4_placeholder(dst: &mut Vec<u8>, tag_bytes: [u8; 9], tag_len: u8) -> usize {
-    let tlen = usize::from(tag_len).min(9);
-    dst.reserve(13);
-    // SAFETY: `dst.reserve(13)` ensures capacity for the 9-byte tag copy and 4-byte placeholder before `set_len`.
-    unsafe {
-        let len = dst.len();
-        let ptr = dst.as_mut_ptr().add(len);
-        core::ptr::copy_nonoverlapping(tag_bytes.as_ptr(), ptr, 9);
-        let len_pos = len + tlen;
-        core::ptr::write_unaligned(ptr.add(tlen).cast::<u32>(), 0);
-        dst.set_len(len_pos + 4);
-        len_pos
-    }
-}
-
-#[inline(always)]
 fn scalar_elem_min_wire_bytes(kind: ScalarKind) -> usize {
     match kind {
         ScalarKind::Bool
@@ -664,22 +2283,6 @@ fn write_raw_tag(dst: &mut Vec<u8>, tag_bytes: [u8; 9], tag_len: u8) {
         let len = dst.len();
         core::ptr::copy_nonoverlapping(tag_bytes.as_ptr(), dst.as_mut_ptr().add(len), 9);
         dst.set_len(len + tlen);
-    }
-}
-
-#[inline(always)]
-fn write_raw_tag_and_len_placeholder(dst: &mut Vec<u8>, tag_bytes: [u8; 9], tag_len: u8) -> usize {
-    let tlen = usize::from(tag_len).min(9);
-    dst.reserve(11);
-    // SAFETY: `dst.reserve(11)` ensures capacity for the 9-byte tag copy and 2-byte placeholder before `set_len`.
-    unsafe {
-        let len = dst.len();
-        let ptr = dst.as_mut_ptr().add(len);
-        core::ptr::copy_nonoverlapping(tag_bytes.as_ptr(), ptr, 9);
-        let len_pos = len + tlen;
-        core::ptr::write_unaligned(ptr.add(tlen).cast::<u16>(), 0);
-        dst.set_len(len_pos + 2);
-        len_pos
     }
 }
 
@@ -1189,12 +2792,62 @@ struct FastDecodeField {
 unsafe impl Send for FastDecodeField {}
 unsafe impl Sync for FastDecodeField {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum FastEncKind {
+    Bool = 0,
+    Uint32 = 1,
+    Uint64 = 2,
+    Sint32 = 3,
+    Sint64 = 4,
+    Enum = 5,
+    Fixed32 = 6,
+    Sfixed32 = 7,
+    Fixed64 = 8,
+    Sfixed64 = 9,
+    Float32 = 10,
+    Float64 = 11,
+    String = 12,
+    Bytes = 13,
+    BytesAsStr = 14,
+    SubMsg = 15,
+    ArrayScalar = 16,
+    ArraySubMsg = 17,
+}
+
+const FEF_SKIP_IF_NONE: u8 = 1 << 0;
+const FEF_DEFAULT_CONST: u8 = 1 << 1;
+const FEF_DEFAULT_EMPTY_LIST: u8 = 1 << 2;
+const FEF_DEFAULT_PBPY_SKIP: u8 = 1 << 3;
+
+#[derive(Clone, Copy)]
+struct FastEncodeField {
+    sub_inner: *const CodecInner,
+    tag_le: u32,
+    slot_offset: u16,
+    field_idx: u16,
+    tag_len: u8,
+    kind: FastEncKind,
+    elem_kind: ScalarKind,
+    elem_wt: u8,
+    flags: u8,
+}
+
+// SAFETY: `sub_inner` points to a `CodecInner` owned by `CodecInner::fields` and is only
+// dereferenced while holding a `Python<'_>` GIL token.
+unsafe impl Send for FastEncodeField {}
+unsafe impl Sync for FastEncodeField {}
+
+const _: () = assert!(core::mem::size_of::<FastEncodeField>() <= 24);
+
 struct CodecInner {
-    // Hot decode cache line (56 bytes):
+    // Hot decode + encode cache line (61 bytes):
     tp_alloc_fn: ffi::allocfunc,
     cls_ptr: *mut ffi::PyTypeObject,
-    fast_decode_fields: Vec<FastDecodeField>,
+    fast_decode_fields: Box<[FastDecodeField]>,
+    fast_encode_fields: Box<[FastEncodeField]>,
     all_seen_mask_64: u64,
+    fast_scalar_budget: u16,
     fast_slot_decode: bool,
     fast_slot_encode: bool,
     fast_alloc: bool,
@@ -1205,7 +2858,6 @@ struct CodecInner {
     field0_wire: Vec<u8>,
     tp_alloc: Option<ffi::allocfunc>,
     empty_str: Py<PyString>,
-    min_wire_reserve: usize,
     has_field_intern: Py<PyString>,
     clear_field_intern: Py<PyString>,
 }
@@ -1273,6 +2925,9 @@ pub(crate) fn extract_i64(
     // SAFETY: GIL is held (`py`) and `ptr` is a valid non-null `PyObject*`.
     unsafe {
         if ffi::PyLong_CheckExact(ptr) != 0 {
+            if let Some(v) = py_long_fast_i64(ptr) {
+                return Ok(v);
+            }
             let mut overflow: std::os::raw::c_int = 0;
             let v = ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
             if overflow != 0 {
@@ -1323,6 +2978,9 @@ pub(crate) fn extract_u64(
     // SAFETY: GIL is held (`py`) and `ptr` is a valid non-null `PyObject*`.
     unsafe {
         if ffi::PyLong_CheckExact(ptr) != 0 {
+            if let Some(u) = py_long_fast_u64(ptr) {
+                return Ok(u);
+            }
             let mut overflow: std::os::raw::c_int = 0;
             let v = ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
             if overflow == 0 {
@@ -1521,18 +3179,14 @@ pub(crate) fn write_scalar_payload(
             let v = extract_f64(py, ptr, field_name)?;
             dst.extend_from_slice(&v.to_bits().to_le_bytes());
         }
-        // SAFETY: GIL is held (`py`) and `ptr` is a valid `PyObject*`; `PyUnicode_AsUTF8AndSize` returns a UTF-8 buffer valid for `size` bytes while `ptr` is alive.
+        // SAFETY: GIL is held (`py`) and `ptr` is a valid `PyObject*`; compact ASCII is read inline and non-ASCII falls back to `PyUnicode_AsUTF8AndSize`.
         ScalarKind::String | ScalarKind::StrAsBytes => unsafe {
-            let mut size: ffi::Py_ssize_t = 0;
-            let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size);
-            if utf8_ptr.is_null() {
-                let err = PyErr::fetch(py);
-                return Err(encode_err(
-                    py,
-                    format!("omnibuf: invalid UTF-8 in field {field_name}: {err}"),
-                ));
-            }
-            write_raw_bytes_elem(dst, utf8_ptr.cast::<u8>(), size as usize);
+            let (utf8_ptr, blen) = if ffi::PyUnicode_CheckExact(ptr) != 0 {
+                py_unicode_exact_utf8(py, ptr, field_name)?
+            } else {
+                py_unicode_as_utf8_slow(py, ptr, field_name)?
+            };
+            write_raw_bytes_elem(dst, utf8_ptr, blen);
         },
         ScalarKind::Bytes => {
             // SAFETY: GIL is held (`py`) and `ptr` is a valid non-null `PyObject*`.
@@ -1806,15 +3460,22 @@ fn extract_sortable_key(
     field_name: &str,
 ) -> PyResult<SortableMapKey> {
     match kind {
-        // SAFETY: GIL is held (`py`) and `ptr` is a valid `PyObject*`; `PyUnicode_AsUTF8AndSize` returns a UTF-8 buffer valid for `size` bytes.
+        // SAFETY: GIL is held (`py`) and `ptr` is a valid `PyObject*`; compact ASCII is read inline and non-ASCII falls back to `PyUnicode_AsUTF8AndSize`.
         ScalarKind::String | ScalarKind::StrAsBytes => unsafe {
-            let mut size: ffi::Py_ssize_t = 0;
-            let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size);
-            if utf8_ptr.is_null() {
-                let err = PyErr::fetch(py);
-                return Err(encode_err(py, format!("omnibuf: invalid UTF-8 key: {err}")));
-            }
-            let slice = std::slice::from_raw_parts(utf8_ptr.cast::<u8>(), size as usize);
+            let (utf8_ptr, blen) = if ffi::PyUnicode_CheckExact(ptr) != 0
+                && let Some(pair) = py_unicode_compact_ascii(ptr)
+            {
+                pair
+            } else {
+                let mut size: ffi::Py_ssize_t = 0;
+                let p = ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size);
+                if p.is_null() {
+                    let err = PyErr::fetch(py);
+                    return Err(encode_err(py, format!("omnibuf: invalid UTF-8 key: {err}")));
+                }
+                (p.cast::<u8>(), size as usize)
+            };
+            let slice = std::slice::from_raw_parts(utf8_ptr, blen);
             Ok(SortableMapKey::Str(
                 std::str::from_utf8(slice)
                     .map_err(|e| encode_err(py, e.to_string()))?
@@ -2232,376 +3893,24 @@ impl CompiledCodec {
     }
 
     #[inline]
-    unsafe fn try_encode_pure_fast_slots(
+    unsafe fn marshal_fast_rev_or_fallback<'py>(
         &self,
-        py: Python<'_>,
-        buf: &mut Vec<u8>,
+        py: Python<'py>,
         inner: &CodecInner,
-        obj_ptr: *mut ffi::PyObject,
-        depth: usize,
-    ) -> Option<PyResult<()>> {
-        if depth > MAX_NESTING_DEPTH {
-            return Some(Err(encode_err(
-                py,
-                format!("omnibuf: nesting depth {depth} exceeds limit {MAX_NESTING_DEPTH}"),
-            )));
-        }
-        // SAFETY: Caller holds the GIL (`py`); `Py_IS_TYPE` confirms exact class match before reading verified slot offsets and exact primitives.
-        unsafe {
-            if obj_ptr.is_null()
-                || !inner.fast_slot_encode
-                || ffi::Py_IS_TYPE(obj_ptr, self.cls.as_ptr().cast::<ffi::PyTypeObject>()) == 0
-            {
-                return None;
+        msg_ptr: *mut ffi::PyObject,
+        deterministic: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); REV_STACK_CAP];
+        // SAFETY: `stack_buf` remains live on this stack frame for the entire lifetime of `rev`.
+        let mut rev = unsafe { RevBuf::new_on_stack(&mut stack_buf) };
+        // SAFETY: GIL is held (`py`) and `inner.fast_slot_encode` is true.
+        match unsafe { encode_fast_slots_rev(py, &mut rev, inner, msg_ptr, 0) } {
+            FAST_ENC_OK => Ok(PyBytes::new(py, rev.as_slice())),
+            FAST_ENC_FALLBACK => {
+                drop(rev);
+                self.marshal_raw_impl(py, msg_ptr, deterministic, false, false)
             }
-            let checkpoint = buf.len();
-            buf.reserve(inner.min_wire_reserve);
-            let none_ptr = ffi::Py_None();
-
-            for fp in &inner.fields {
-                let mut val_ptr = *obj_ptr
-                    .byte_add(fp.slot_offset)
-                    .cast::<*mut ffi::PyObject>();
-                if val_ptr.is_null() {
-                    buf.truncate(checkpoint);
-                    return None;
-                }
-                if val_ptr == none_ptr {
-                    if fp.skip_if_none {
-                        continue;
-                    }
-                    match &fp.default_plan {
-                        DefaultPlan::Const(c) => {
-                            let cp = c.as_ptr();
-                            if cp == none_ptr {
-                                continue;
-                            }
-                            val_ptr = cp;
-                        }
-                        DefaultPlan::EmptyList => {
-                            if depth + 1 > MAX_NESTING_DEPTH {
-                                return Some(Err(encode_err(
-                                    py,
-                                    format!(
-                                        "omnibuf: array nesting depth {} exceeds limit {MAX_NESTING_DEPTH}",
-                                        depth + 1
-                                    ),
-                                )));
-                            }
-                            match &fp.kind {
-                                FieldPlanKind::ArrayScalar { elem_wt, .. } => {
-                                    let lp = write_raw_tag_and_len_placeholder(
-                                        buf,
-                                        fp.tag_bytes,
-                                        fp.tag_len,
-                                    );
-                                    buf.extend_from_slice(&[*elem_wt, 0x01]);
-                                    backpatch_container_fast(buf, lp);
-                                    continue;
-                                }
-                                FieldPlanKind::ArraySubMsg { .. } => {
-                                    let lp = write_raw_tag_and_len_placeholder(
-                                        buf,
-                                        fp.tag_bytes,
-                                        fp.tag_len,
-                                    );
-                                    buf.extend_from_slice(&[WIRE_SUB_MSG, 0x01]);
-                                    backpatch_container_fast(buf, lp);
-                                    continue;
-                                }
-                                _ => {
-                                    buf.truncate(checkpoint);
-                                    return None;
-                                }
-                            }
-                        }
-                        DefaultPlan::PbpySkip => continue,
-                        _ => {
-                            buf.truncate(checkpoint);
-                            return None;
-                        }
-                    }
-                }
-
-                match &fp.kind {
-                    FieldPlanKind::Scalar { kind, .. } => {
-                        match Self::encode_exact_scalar_tagged(py, buf, fp, *kind, val_ptr) {
-                            Some(Ok(())) => {}
-                            Some(Err(e)) => return Some(Err(e)),
-                            None => {
-                                buf.truncate(checkpoint);
-                                return None;
-                            }
-                        }
-                    }
-                    FieldPlanKind::SubMsg { codec } => {
-                        if depth + 1 > MAX_NESTING_DEPTH {
-                            return Some(Err(encode_err(
-                                py,
-                                format!(
-                                    "omnibuf: nesting depth {} exceeds limit {MAX_NESTING_DEPTH}",
-                                    depth + 1
-                                ),
-                            )));
-                        }
-                        let sub = codec.get();
-                        let Some(sub_inner) = sub.inner.get() else {
-                            buf.truncate(checkpoint);
-                            return None;
-                        };
-                        let sub_min = slot_submsg_min_wire_size(
-                            sub.cls.as_ptr().cast::<ffi::PyTypeObject>(),
-                            sub_inner,
-                            val_ptr,
-                        );
-                        let use_len4 = sub_min > 16_383;
-                        if use_len4 {
-                            buf.reserve(sub_min.saturating_add(64));
-                        }
-                        let len_pos = if use_len4 {
-                            write_raw_tag_and_len4_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        } else {
-                            write_raw_tag_and_len_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        };
-                        match sub.try_encode_pure_fast_slots(py, buf, sub_inner, val_ptr, depth + 1)
-                        {
-                            Some(Ok(())) => {
-                                if use_len4 {
-                                    backpatch_container_len4(buf, len_pos);
-                                } else {
-                                    backpatch_container_fast(buf, len_pos);
-                                }
-                            }
-                            Some(Err(e)) => return Some(Err(e)),
-                            None => {
-                                buf.truncate(checkpoint);
-                                return None;
-                            }
-                        }
-                    }
-                    FieldPlanKind::ArrayScalar {
-                        elem_kind, elem_wt, ..
-                    } => {
-                        if depth + 1 > MAX_NESTING_DEPTH {
-                            return Some(Err(encode_err(
-                                py,
-                                format!(
-                                    "omnibuf: array nesting depth {} exceeds limit {MAX_NESTING_DEPTH}",
-                                    depth + 1
-                                ),
-                            )));
-                        }
-                        if ffi::PyList_CheckExact(val_ptr) == 0 {
-                            buf.truncate(checkpoint);
-                            return None;
-                        }
-                        let n = ffi::PyList_GET_SIZE(val_ptr) as usize;
-                        let use_len4 = 2usize.saturating_add(
-                            n.saturating_mul(scalar_elem_min_wire_bytes(*elem_kind)),
-                        ) > 16_383;
-                        let len_pos = if use_len4 {
-                            write_raw_tag_and_len4_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        } else {
-                            write_raw_tag_and_len_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        };
-                        buf.push(*elem_wt);
-                        append_varint(buf, n as u64);
-
-                        match *elem_kind {
-                            ScalarKind::String | ScalarKind::StrAsBytes => {
-                                for i in 0..n {
-                                    let item_ptr =
-                                        ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
-                                    if ffi::PyUnicode_CheckExact(item_ptr) == 0 {
-                                        buf.truncate(checkpoint);
-                                        return None;
-                                    }
-                                    let mut size: ffi::Py_ssize_t = 0;
-                                    let utf8_ptr =
-                                        ffi::PyUnicode_AsUTF8AndSize(item_ptr, &mut size);
-                                    if utf8_ptr.is_null() {
-                                        let err = PyErr::fetch(py);
-                                        return Some(Err(encode_err(
-                                            py,
-                                            format!(
-                                                "omnibuf: invalid UTF-8 in field {}: {err}",
-                                                fp.wire_name
-                                            ),
-                                        )));
-                                    }
-                                    write_raw_bytes_elem(buf, utf8_ptr.cast::<u8>(), size as usize);
-                                }
-                            }
-                            ScalarKind::Uint32 => {
-                                let Some(reserve_bytes) = n.checked_mul(9) else {
-                                    return Some(Err(encode_err(
-                                        py,
-                                        format!(
-                                            "omnibuf: field {} array size overflow",
-                                            fp.wire_name
-                                        ),
-                                    )));
-                                };
-                                if buf.try_reserve(reserve_bytes).is_err() {
-                                    return Some(Err(encode_err(
-                                        py,
-                                        format!(
-                                            "omnibuf: field {} allocation failed",
-                                            fp.wire_name
-                                        ),
-                                    )));
-                                }
-                                for i in 0..n {
-                                    let item_ptr =
-                                        ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
-                                    if ffi::PyLong_CheckExact(item_ptr) == 0 {
-                                        buf.truncate(checkpoint);
-                                        return None;
-                                    }
-                                    let mut overflow: std::os::raw::c_int = 0;
-                                    let v =
-                                        ffi::PyLong_AsLongLongAndOverflow(item_ptr, &mut overflow);
-                                    if overflow == 0 && (v as u64) <= u64::from(u32::MAX) {
-                                        let c = buf.len();
-                                        let written =
-                                            put_varint_inline(buf.as_mut_ptr().add(c), v as u64);
-                                        buf.set_len(c + written);
-                                    } else {
-                                        return Some(Err(encode_err(
-                                            py,
-                                            format!(
-                                                "omnibuf: field {} uint32 out of range",
-                                                fp.wire_name
-                                            ),
-                                        )));
-                                    }
-                                }
-                            }
-                            _ => {
-                                for i in 0..n {
-                                    let item_ptr =
-                                        ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
-                                    if !is_exact_primitive(*elem_kind, item_ptr) {
-                                        buf.truncate(checkpoint);
-                                        return None;
-                                    }
-                                    if let Err(e) = write_scalar_payload(
-                                        py,
-                                        buf,
-                                        *elem_kind,
-                                        item_ptr,
-                                        &fp.wire_name,
-                                    ) {
-                                        return Some(Err(e));
-                                    }
-                                }
-                            }
-                        }
-                        if use_len4 {
-                            backpatch_container_len4(buf, len_pos);
-                        } else {
-                            backpatch_container_fast(buf, len_pos);
-                        }
-                    }
-                    FieldPlanKind::ArraySubMsg { codec } => {
-                        if depth + 1 > MAX_NESTING_DEPTH {
-                            return Some(Err(encode_err(
-                                py,
-                                format!(
-                                    "omnibuf: array nesting depth {} exceeds limit {MAX_NESTING_DEPTH}",
-                                    depth + 1
-                                ),
-                            )));
-                        }
-                        if ffi::PyList_CheckExact(val_ptr) == 0 {
-                            buf.truncate(checkpoint);
-                            return None;
-                        }
-                        let sub = codec.get();
-                        let Some(sub_inner) = sub.inner.get() else {
-                            buf.truncate(checkpoint);
-                            return None;
-                        };
-                        let n = ffi::PyList_GET_SIZE(val_ptr) as usize;
-                        let sub_cls_ptr = sub.cls.as_ptr().cast::<ffi::PyTypeObject>();
-                        let mut arr_min = 2usize.saturating_add(n.saturating_mul(2));
-                        if n <= 64 {
-                            for i in 0..n {
-                                let item_ptr = ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
-                                arr_min = arr_min.saturating_add(slot_submsg_min_wire_size(
-                                    sub_cls_ptr,
-                                    sub_inner,
-                                    item_ptr,
-                                ));
-                            }
-                        }
-                        let use_len4 = arr_min > 16_383;
-                        if use_len4 {
-                            buf.reserve(arr_min.saturating_add(64));
-                        }
-                        let len_pos = if use_len4 {
-                            write_raw_tag_and_len4_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        } else {
-                            write_raw_tag_and_len_placeholder(buf, fp.tag_bytes, fp.tag_len)
-                        };
-                        buf.push(WIRE_SUB_MSG);
-                        append_varint(buf, n as u64);
-
-                        for i in 0..n {
-                            let item_ptr = ffi::PyList_GET_ITEM(val_ptr, i as ffi::Py_ssize_t);
-                            let elem_len4 = use_len4
-                                && slot_submsg_min_wire_size(sub_cls_ptr, sub_inner, item_ptr)
-                                    > 16_383;
-                            let elem_len_pos = buf.len();
-                            if elem_len4 {
-                                buf.reserve(4);
-                                core::ptr::write_unaligned(
-                                    buf.as_mut_ptr().add(elem_len_pos).cast::<u32>(),
-                                    0u32,
-                                );
-                                buf.set_len(elem_len_pos + 4);
-                            } else {
-                                buf.reserve(2);
-                                core::ptr::write_unaligned(
-                                    buf.as_mut_ptr().add(elem_len_pos).cast::<u16>(),
-                                    0u16,
-                                );
-                                buf.set_len(elem_len_pos + 2);
-                            }
-                            match sub.try_encode_pure_fast_slots(
-                                py,
-                                buf,
-                                sub_inner,
-                                item_ptr,
-                                depth + 2,
-                            ) {
-                                Some(Ok(())) => {
-                                    if elem_len4 {
-                                        backpatch_container_len4(buf, elem_len_pos);
-                                    } else {
-                                        backpatch_container_fast(buf, elem_len_pos);
-                                    }
-                                }
-                                Some(Err(e)) => return Some(Err(e)),
-                                None => {
-                                    buf.truncate(checkpoint);
-                                    return None;
-                                }
-                            }
-                        }
-                        if use_len4 {
-                            backpatch_container_len4(buf, len_pos);
-                        } else {
-                            backpatch_container_fast(buf, len_pos);
-                        }
-                    }
-                    FieldPlanKind::Map { .. } => {
-                        buf.truncate(checkpoint);
-                        return None;
-                    }
-                }
-            }
-            Some(Ok(()))
+            _ => Err(PyErr::fetch(py)),
         }
     }
 
@@ -2629,6 +3938,16 @@ impl CompiledCodec {
                 }
                 ScalarKind::Uint32 => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
+                        if let Some(u) = py_long_fast_u64(val_ptr) {
+                            if u <= u64::from(u32::MAX) {
+                                write_raw_tagged_varint(dst, fp.tag_bytes, fp.tag_len, u);
+                                return Some(Ok(()));
+                            }
+                            return Some(Err(encode_err(
+                                py,
+                                format!("omnibuf: field {} uint32 out of range", fp.wire_name),
+                            )));
+                        }
                         let mut overflow: std::os::raw::c_int = 0;
                         let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
                         if overflow == 0 && (v as u64) <= u64::from(u32::MAX) {
@@ -2652,11 +3971,11 @@ impl CompiledCodec {
                 }
                 ScalarKind::Sint32 | ScalarKind::Enum => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
-                        let mut overflow: std::os::raw::c_int = 0;
-                        let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
-                        if overflow == 0
-                            && let Ok(v32) = i32::try_from(v)
-                        {
+                        let v = match extract_i64(py, val_ptr, &fp.wire_name) {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        if let Ok(v32) = i32::try_from(v) {
                             let zz32 = u64::from(((v32 << 1) ^ (v32 >> 31)) as u32);
                             write_raw_tagged_varint(dst, fp.tag_bytes, fp.tag_len, zz32);
                             return Some(Ok(()));
@@ -2670,31 +3989,24 @@ impl CompiledCodec {
                 }
                 ScalarKind::Sint64 => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
-                        let mut overflow: std::os::raw::c_int = 0;
-                        let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
-                        if overflow == 0 {
+                        return Some(extract_i64(py, val_ptr, &fp.wire_name).map(|v| {
                             write_raw_tagged_varint(
                                 dst,
                                 fp.tag_bytes,
                                 fp.tag_len,
                                 encode_zigzag(v),
                             );
-                            return Some(Ok(()));
-                        }
-                        return Some(Err(encode_err(
-                            py,
-                            format!("omnibuf: field {} integer out of range", fp.wire_name),
-                        )));
+                        }));
                     }
                     None
                 }
                 ScalarKind::Fixed32 => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
-                        let mut overflow: std::os::raw::c_int = 0;
-                        let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
-                        if overflow == 0
-                            && let Ok(u) = u32::try_from(v)
-                        {
+                        let v = match extract_i64(py, val_ptr, &fp.wire_name) {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        if let Ok(u) = u32::try_from(v) {
                             write_raw_tagged_fixed4(dst, fp.tag_bytes, fp.tag_len, u.to_le_bytes());
                             return Some(Ok(()));
                         }
@@ -2707,11 +4019,11 @@ impl CompiledCodec {
                 }
                 ScalarKind::Sfixed32 => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
-                        let mut overflow: std::os::raw::c_int = 0;
-                        let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
-                        if overflow == 0
-                            && let Ok(i) = i32::try_from(v)
-                        {
+                        let v = match extract_i64(py, val_ptr, &fp.wire_name) {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        if let Ok(i) = i32::try_from(v) {
                             write_raw_tagged_fixed4(dst, fp.tag_bytes, fp.tag_len, i.to_le_bytes());
                             return Some(Ok(()));
                         }
@@ -2732,16 +4044,9 @@ impl CompiledCodec {
                 }
                 ScalarKind::Sfixed64 => {
                     if ffi::PyLong_CheckExact(val_ptr) != 0 {
-                        let mut overflow: std::os::raw::c_int = 0;
-                        let v = ffi::PyLong_AsLongLongAndOverflow(val_ptr, &mut overflow);
-                        if overflow == 0 {
+                        return Some(extract_i64(py, val_ptr, &fp.wire_name).map(|v| {
                             write_raw_tagged_fixed8(dst, fp.tag_bytes, fp.tag_len, v.to_le_bytes());
-                            return Some(Ok(()));
-                        }
-                        return Some(Err(encode_err(
-                            py,
-                            format!("omnibuf: field {} integer out of range", fp.wire_name),
-                        )));
+                        }));
                     }
                     None
                 }
@@ -2780,22 +4085,12 @@ impl CompiledCodec {
                 }
                 ScalarKind::String | ScalarKind::StrAsBytes => {
                     if ffi::PyUnicode_CheckExact(val_ptr) != 0 {
-                        let mut size: ffi::Py_ssize_t = 0;
-                        let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(val_ptr, &mut size);
-                        if utf8_ptr.is_null() {
-                            let err = PyErr::fetch(py);
-                            return Some(Err(encode_err(
-                                py,
-                                format!("omnibuf: invalid UTF-8 in field {}: {err}", fp.wire_name),
-                            )));
-                        }
-                        write_raw_tagged_bytes(
-                            dst,
-                            fp.tag_bytes,
-                            fp.tag_len,
-                            utf8_ptr.cast::<u8>(),
-                            size as usize,
-                        );
+                        let (utf8_ptr, blen) =
+                            match py_unicode_exact_utf8(py, val_ptr, &fp.wire_name) {
+                                Ok(pair) => pair,
+                                Err(e) => return Some(Err(e)),
+                            };
+                        write_raw_tagged_bytes(dst, fp.tag_bytes, fp.tag_len, utf8_ptr, blen);
                         return Some(Ok(()));
                     }
                     None
@@ -2882,19 +4177,9 @@ impl CompiledCodec {
                     for i in 0..n {
                         let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
                         if ffi::PyUnicode_CheckExact(item_ptr) != 0 {
-                            let mut size: ffi::Py_ssize_t = 0;
-                            let utf8_ptr = ffi::PyUnicode_AsUTF8AndSize(item_ptr, &mut size);
-                            if utf8_ptr.is_null() {
-                                let err = PyErr::fetch(py);
-                                return Err(encode_err(
-                                    py,
-                                    format!(
-                                        "omnibuf: invalid UTF-8 in field {}: {err}",
-                                        fp.wire_name
-                                    ),
-                                ));
-                            }
-                            write_raw_bytes_elem(buf, utf8_ptr.cast::<u8>(), size as usize);
+                            let (utf8_ptr, blen) =
+                                py_unicode_exact_utf8(py, item_ptr, &fp.wire_name)?;
+                            write_raw_bytes_elem(buf, utf8_ptr, blen);
                         } else {
                             let mut tail: Vec<Bound<'_, PyAny>> = Vec::with_capacity(n - i);
                             for j in i..n {
@@ -2918,10 +4203,13 @@ impl CompiledCodec {
                     for i in 0..n {
                         let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
                         if ffi::PyLong_CheckExact(item_ptr) != 0 {
-                            let mut overflow: std::os::raw::c_int = 0;
-                            let v = ffi::PyLong_AsLongLongAndOverflow(item_ptr, &mut overflow);
-                            if overflow == 0 && (v as u64) <= u64::from(u32::MAX) {
-                                append_varint(buf, v as u64);
+                            let u = if let Some(v) = py_long_fast_u64(item_ptr) {
+                                v
+                            } else {
+                                extract_u64(py, item_ptr, &fp.wire_name)?
+                            };
+                            if u <= u64::from(u32::MAX) {
+                                append_varint(buf, u);
                             } else {
                                 return Err(encode_err(
                                     py,
@@ -3028,53 +4316,80 @@ impl CompiledCodec {
 
             if HAS_GIL {
                 let sub_inner = sub.inner_plan(py)?;
-                let mut idx = 0usize;
-                while idx < n {
-                    let item_ptr = ffi::PyList_GET_ITEM(list_ptr, idx as ffi::Py_ssize_t);
-                    let elem_len_pos = enc.buf_mut().len();
-                    enc.buf_mut().extend_from_slice(&[0, 0]);
-                    match sub.try_encode_pure_fast_slots(
-                        py,
-                        enc.buf_mut(),
-                        sub_inner,
-                        item_ptr,
-                        depth + 2,
-                    ) {
-                        Some(Ok(())) => {
-                            backpatch_container_len(enc.buf_mut(), elem_len_pos);
-                            idx += 1;
-                        }
-                        Some(Err(e)) => return Err(e),
-                        None => {
-                            enc.buf_mut().truncate(elem_len_pos);
-                            let mut tail: Vec<Bound<'_, PyAny>> = Vec::with_capacity(n - idx);
-                            for j in idx..n {
-                                let jp = ffi::PyList_GET_ITEM(list_ptr, j as ffi::Py_ssize_t);
-                                tail.push(Borrowed::from_ptr(py, jp).to_owned());
-                            }
-                            for item in &tail {
-                                if item.is_none() {
-                                    return Err(encode_err(
-                                        py,
-                                        format!(
-                                            "omnibuf: list elements in {} cannot be None",
-                                            fp.wire_name
-                                        ),
-                                    ));
+                if sub_inner.fast_slot_encode {
+                    let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); REV_STACK_CAP];
+                    let mut idx = 0usize;
+                    while idx < n {
+                        let item_ptr = ffi::PyList_GET_ITEM(list_ptr, idx as ffi::Py_ssize_t);
+                        let mut rev = RevBuf::new_on_stack(&mut stack_buf);
+                        match encode_fast_slots_rev(py, &mut rev, sub_inner, item_ptr, depth + 2) {
+                            FAST_ENC_OK => {
+                                let sub_slice = rev.as_slice();
+                                let sub_len = sub_slice.len();
+                                let dst = enc.buf_mut();
+                                dst.reserve(sub_len + 9);
+                                let c = dst.len();
+                                let p = dst.as_mut_ptr().add(c);
+                                let lw = put_container_len_fwd(p, sub_len);
+                                if sub_len > 0 {
+                                    copy_bytes_fast(sub_slice.as_ptr(), p.add(lw), sub_len);
                                 }
-                                let lp = enc.buf_mut().len();
-                                enc.buf_mut().extend_from_slice(&[0, 0]);
-                                sub.encode_msg_into(
-                                    py,
-                                    enc,
-                                    item.as_ptr(),
-                                    deterministic,
-                                    depth + 2,
-                                )?;
-                                backpatch_container_len(enc.buf_mut(), lp);
+                                dst.set_len(c + lw + sub_len);
+                                idx += 1;
                             }
-                            break;
+                            FAST_ENC_FALLBACK => {
+                                drop(rev);
+                                let mut tail: Vec<Bound<'_, PyAny>> = Vec::with_capacity(n - idx);
+                                for j in idx..n {
+                                    let jp = ffi::PyList_GET_ITEM(list_ptr, j as ffi::Py_ssize_t);
+                                    tail.push(Borrowed::from_ptr(py, jp).to_owned());
+                                }
+                                for item in &tail {
+                                    if item.is_none() {
+                                        return Err(encode_err(
+                                            py,
+                                            format!(
+                                                "omnibuf: list elements in {} cannot be None",
+                                                fp.wire_name
+                                            ),
+                                        ));
+                                    }
+                                    let lp = enc.buf_mut().len();
+                                    enc.buf_mut().extend_from_slice(&[0, 0]);
+                                    sub.encode_msg_into(
+                                        py,
+                                        enc,
+                                        item.as_ptr(),
+                                        deterministic,
+                                        depth + 2,
+                                    )?;
+                                    backpatch_container_len(enc.buf_mut(), lp);
+                                }
+                                break;
+                            }
+                            _ => return Err(PyErr::fetch(py)),
                         }
+                    }
+                } else {
+                    let mut items: Vec<Bound<'_, PyAny>> = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let item_ptr = ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t);
+                        items.push(Borrowed::from_ptr(py, item_ptr).to_owned());
+                    }
+                    for item in &items {
+                        if item.is_none() {
+                            return Err(encode_err(
+                                py,
+                                format!(
+                                    "omnibuf: list elements in {} cannot be None",
+                                    fp.wire_name
+                                ),
+                            ));
+                        }
+                        let elem_len_pos = enc.buf_mut().len();
+                        enc.buf_mut().extend_from_slice(&[0, 0]);
+                        sub.encode_msg_into(py, enc, item.as_ptr(), deterministic, depth + 2)?;
+                        backpatch_container_len(enc.buf_mut(), elem_len_pos);
                     }
                 }
             } else {
@@ -3537,6 +4852,18 @@ impl CompiledCodec {
         deterministic: bool,
         depth: usize,
     ) -> PyResult<()> {
+        self.encode_msg_into_impl(py, enc, obj_ptr, deterministic, depth, true)
+    }
+
+    fn encode_msg_into_impl(
+        &self,
+        py: Python<'_>,
+        enc: &mut Encoder,
+        obj_ptr: *mut ffi::PyObject,
+        deterministic: bool,
+        depth: usize,
+        allow_fast: bool,
+    ) -> PyResult<()> {
         if depth > MAX_NESTING_DEPTH {
             return Err(encode_err(
                 py,
@@ -3544,14 +4871,18 @@ impl CompiledCodec {
             ));
         }
         let inner = self.inner_plan(py)?;
-        if HAS_GIL
-            && let Some(res) =
-                // SAFETY: GIL is held (`py`, `HAS_GIL`) and `obj_ptr` is a valid `PyObject*`.
-                unsafe {
-                    self.try_encode_pure_fast_slots(py, enc.buf_mut(), inner, obj_ptr, depth)
+        if allow_fast && inner.fast_slot_encode {
+            let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); REV_STACK_CAP];
+            // SAFETY: `stack_buf` stays alive on this stack frame for the lifetime of `rev`; GIL is held and `inner.fast_slot_encode` guarantees `HAS_GIL`.
+            let mut rev = unsafe { RevBuf::new_on_stack(&mut stack_buf) };
+            match unsafe { encode_fast_slots_rev(py, &mut rev, inner, obj_ptr, depth) } {
+                FAST_ENC_OK => {
+                    enc.buf_mut().extend_from_slice(rev.as_slice());
+                    return Ok(());
                 }
-        {
-            return res;
+                FAST_ENC_FALLBACK => {}
+                _ => return Err(PyErr::fetch(py)),
+            }
         }
         // SAFETY: GIL is held (`py`) and `obj_ptr` is a valid non-null `PyObject*`.
         let obj_bound = unsafe { Borrowed::from_ptr(py, obj_ptr) };
@@ -6197,6 +7528,26 @@ impl CompiledCodec {
         deterministic: bool,
         self_describing: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        if !self_describing
+            && let Some(inner) = self.inner.get()
+            && inner.fast_slot_encode
+        {
+            // SAFETY: GIL is held (`py`) and `inner.fast_slot_encode` guarantees `HAS_GIL`.
+            return unsafe { self.marshal_fast_rev_or_fallback(py, inner, msg_ptr, deterministic) };
+        }
+        self.marshal_raw_impl(py, msg_ptr, deterministic, self_describing, true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn marshal_raw_impl<'py>(
+        &self,
+        py: Python<'py>,
+        msg_ptr: *mut ffi::PyObject,
+        deterministic: bool,
+        self_describing: bool,
+        allow_fast_root: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         let inner = self.inner_plan(py)?;
         TLS_ENCODER.with(|cell| {
             if let Ok(mut enc) = cell.try_borrow_mut() {
@@ -6205,14 +7556,21 @@ impl CompiledCodec {
                 if self_describing {
                     self.write_field0(py, guard.0.buf_mut(), msg_ptr, inner)?;
                 }
-                self.encode_msg_into(py, guard.0, msg_ptr, deterministic, 0)?;
+                self.encode_msg_into_impl(py, guard.0, msg_ptr, deterministic, 0, allow_fast_root)?;
                 Ok(PyBytes::new(py, guard.0.as_bytes()))
             } else {
                 let mut fallback = Encoder::new(256);
                 if self_describing {
                     self.write_field0(py, fallback.buf_mut(), msg_ptr, inner)?;
                 }
-                self.encode_msg_into(py, &mut fallback, msg_ptr, deterministic, 0)?;
+                self.encode_msg_into_impl(
+                    py,
+                    &mut fallback,
+                    msg_ptr,
+                    deterministic,
+                    0,
+                    allow_fast_root,
+                )?;
                 Ok(PyBytes::new(py, fallback.as_bytes()))
             }
         })
@@ -6555,14 +7913,124 @@ impl CompiledCodec {
             }
         }
 
-        let fast_slot_encode = !self.pbpy_mode
+        let fast_slot_encode = HAS_GIL
+            && !self.pbpy_mode
+            && fields.len() <= 2048
             && fields.iter().all(|f| {
                 f.slot_offset != usize::MAX
+                    && f.slot_offset <= usize::from(u16::MAX)
                     && !f.pbpy_presence
                     && !f.omitempty
                     && f.oneof_siblings.is_empty()
+                    && f.tag_len <= 4
+                    && f.tag_false_len <= 4
+                    && !matches!(f.kind, FieldPlanKind::Map { .. })
             });
-        let min_wire_reserve = fields.len() * 8;
+
+        let mut fast_encode_fields = Vec::new();
+        let mut fast_scalar_budget: u16 = 0;
+        if fast_slot_encode {
+            fast_encode_fields.reserve_exact(fields.len());
+            let mut budget_acc = 0usize;
+            // Stored in reverse field order so the reverse stack encoder iterates forward sequentially.
+            for fp in fields.iter().rev() {
+                let (enc_kind, elem_kind, elem_wt, sub_inner) = match &fp.kind {
+                    FieldPlanKind::Scalar { kind, .. } => {
+                        let ek = match kind {
+                            ScalarKind::Bool => FastEncKind::Bool,
+                            ScalarKind::Uint32 => FastEncKind::Uint32,
+                            ScalarKind::Uint64 => FastEncKind::Uint64,
+                            ScalarKind::Sint32 => FastEncKind::Sint32,
+                            ScalarKind::Sint64 => FastEncKind::Sint64,
+                            ScalarKind::Enum => FastEncKind::Enum,
+                            ScalarKind::Fixed32 => FastEncKind::Fixed32,
+                            ScalarKind::Sfixed32 => FastEncKind::Sfixed32,
+                            ScalarKind::Fixed64 => FastEncKind::Fixed64,
+                            ScalarKind::Sfixed64 => FastEncKind::Sfixed64,
+                            ScalarKind::Float32 => FastEncKind::Float32,
+                            ScalarKind::Float64 => FastEncKind::Float64,
+                            ScalarKind::String | ScalarKind::StrAsBytes => FastEncKind::String,
+                            ScalarKind::Bytes => FastEncKind::Bytes,
+                            ScalarKind::BytesAsStr => FastEncKind::BytesAsStr,
+                        };
+                        (ek, ScalarKind::Bool, 0u8, std::ptr::null())
+                    }
+                    FieldPlanKind::SubMsg { codec } => {
+                        let si = codec
+                            .get()
+                            .inner
+                            .get()
+                            .filter(|i| i.fast_slot_encode)
+                            .map_or(std::ptr::null(), std::ptr::from_ref);
+                        (FastEncKind::SubMsg, ScalarKind::Bool, 0u8, si)
+                    }
+                    FieldPlanKind::ArrayScalar {
+                        elem_kind, elem_wt, ..
+                    } => (
+                        FastEncKind::ArrayScalar,
+                        *elem_kind,
+                        *elem_wt,
+                        std::ptr::null(),
+                    ),
+                    FieldPlanKind::ArraySubMsg { codec } => {
+                        let si = codec
+                            .get()
+                            .inner
+                            .get()
+                            .filter(|i| i.fast_slot_encode)
+                            .map_or(std::ptr::null(), std::ptr::from_ref);
+                        (FastEncKind::ArraySubMsg, ScalarKind::Bool, 0u8, si)
+                    }
+                    FieldPlanKind::Map { .. } => unreachable!(),
+                };
+                budget_acc += match enc_kind {
+                    FastEncKind::Bool => 4,
+                    FastEncKind::Uint32
+                    | FastEncKind::Uint64
+                    | FastEncKind::Sint32
+                    | FastEncKind::Sint64
+                    | FastEncKind::Enum
+                    | FastEncKind::SubMsg => 13,
+                    FastEncKind::Fixed32 | FastEncKind::Sfixed32 | FastEncKind::Float32 => 8,
+                    FastEncKind::Fixed64 | FastEncKind::Sfixed64 | FastEncKind::Float64 => 12,
+                    FastEncKind::String | FastEncKind::Bytes | FastEncKind::BytesAsStr => 0,
+                    FastEncKind::ArrayScalar | FastEncKind::ArraySubMsg => 23,
+                };
+                let (raw_tag, tag_len) = if enc_kind == FastEncKind::Bool {
+                    (fp.tag_false_bytes, fp.tag_false_len)
+                } else {
+                    (fp.tag_bytes, fp.tag_len)
+                };
+                // Store tag bytes right-aligned in the top bytes of the LE u32 for branchless reverse writes.
+                let tag_le = match tag_len {
+                    1 => u32::from_le_bytes([0, 0, 0, raw_tag[0]]),
+                    2 => u32::from_le_bytes([0, 0, raw_tag[0], raw_tag[1]]),
+                    _ => u32::from_le_bytes([raw_tag[0], raw_tag[1], raw_tag[2], raw_tag[3]]),
+                };
+                let mut flags = 0u8;
+                if fp.skip_if_none {
+                    flags |= FEF_SKIP_IF_NONE;
+                }
+                match &fp.default_plan {
+                    DefaultPlan::Const(_) => flags |= FEF_DEFAULT_CONST,
+                    DefaultPlan::EmptyList => flags |= FEF_DEFAULT_EMPTY_LIST,
+                    DefaultPlan::PbpySkip => flags |= FEF_DEFAULT_PBPY_SKIP,
+                    _ => {}
+                }
+                fast_encode_fields.push(FastEncodeField {
+                    sub_inner,
+                    tag_le,
+                    slot_offset: fp.slot_offset as u16,
+                    field_idx: fp.index as u16,
+                    tag_len,
+                    kind: enc_kind,
+                    elem_kind,
+                    elem_wt,
+                    flags,
+                });
+            }
+            fast_scalar_budget = budget_acc as u16;
+        }
 
         let max_dense = fields
             .iter()
@@ -6742,7 +8210,9 @@ impl CompiledCodec {
 
         let _ = self.inner.set(CodecInner {
             fields,
-            fast_decode_fields,
+            fast_decode_fields: fast_decode_fields.into_boxed_slice(),
+            fast_encode_fields: fast_encode_fields.into_boxed_slice(),
+            fast_scalar_budget,
             fast_tag_map,
             dense_by_num,
             field0_wire: field0_wire.as_bytes().to_vec(),
@@ -6753,7 +8223,6 @@ impl CompiledCodec {
             tp_alloc_fn: tp_alloc.unwrap_or(ffi::PyType_GenericAlloc),
             cls_ptr: self.cls.as_ptr().cast::<ffi::PyTypeObject>(),
             empty_str: PyString::intern(py, "").unbind(),
-            min_wire_reserve,
             all_seen_mask_64,
             has_field_intern: PyString::intern(py, "has_field").unbind(),
             clear_field_intern: PyString::intern(py, "clear_field").unbind(),
@@ -6787,7 +8256,16 @@ impl CompiledCodec {
         deterministic: bool,
         self_describing: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.marshal_raw(py, msg.as_ptr(), deterministic, self_describing)
+        if !self_describing
+            && let Some(inner) = self.inner.get()
+            && inner.fast_slot_encode
+        {
+            // SAFETY: GIL is held (`py`) and `inner.fast_slot_encode` guarantees `HAS_GIL`.
+            return unsafe {
+                self.marshal_fast_rev_or_fallback(py, inner, msg.as_ptr(), deterministic)
+            };
+        }
+        self.marshal_raw_impl(py, msg.as_ptr(), deterministic, self_describing, true)
     }
 
     #[pyo3(signature = (data, out=None, *, max_elements=None, zero_copy_bytes=false))]

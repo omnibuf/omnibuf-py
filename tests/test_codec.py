@@ -280,3 +280,159 @@ def test_fast_slot_encode_emits_canonical_container_lengths() -> None:
     assert len(big_wire) > 300 * 1024
     small = AnnotatedPeerUpdate(router_id="ok")
     assert omnibuf.unmarshal(omnibuf.marshal(small), AnnotatedPeerUpdate).router_id == "ok"
+
+
+def test_fast_rev_encode_int_string_and_tag_boundaries() -> None:
+    """Verify inline PyLong 0/1/2/3-digit boundaries, compact ASCII + UTF-8, and 1/2/4/9-byte tags."""
+    from omnibuf import OmniBufEncodeError, omnibuf_field, omnibuf_message
+
+    boundary_msg: Any = omnibuf_message(
+        make_dataclass(
+            "BoundaryMsg",
+            [
+                ("b1", bool, omnibuf_field(1, default=False, omitempty=False)),
+                ("b2", bool, omnibuf_field(10, default=False, omitempty=False)),
+                ("b4", bool, omnibuf_field(2000, default=False, omitempty=False)),
+                ("u32", int, omnibuf_field(2, default=0, wire="uint32", omitempty=False)),
+                ("u64", int, omnibuf_field(3, default=0, wire="uint64", omitempty=False)),
+                ("s32", int, omnibuf_field(4, default=0, wire="sint32", omitempty=False)),
+                ("s64", int, omnibuf_field(5, default=0, wire="sint64", omitempty=False)),
+                ("f32", int, omnibuf_field(6, default=0, wire="fixed32", omitempty=False)),
+                ("sf32", int, omnibuf_field(7, default=0, wire="sfixed32", omitempty=False)),
+                ("f64", int, omnibuf_field(8, default=0, wire="fixed64", omitempty=False)),
+                ("sf64", int, omnibuf_field(9, default=0, wire="sfixed64", omitempty=False)),
+                ("text", str, omnibuf_field(11, default="", omitempty=False)),
+                (
+                    "texts",
+                    list[str],
+                    omnibuf_field(12, default_factory=list, omitempty=False),
+                ),
+                (
+                    "u32s",
+                    list[int],
+                    omnibuf_field(13, default_factory=list, elem_wire="uint32", omitempty=False),
+                ),
+            ],
+            slots=True,
+        )
+    )
+
+    u64_cases = [
+        0,
+        1,
+        127,
+        128,
+        16383,
+        16384,
+        (1 << 30) - 1,
+        1 << 30,
+        (1 << 32) - 1,
+        9876543210,
+        (1 << 60) - 1,
+        1 << 60,
+        (1 << 63) - 1,
+        (1 << 64) - 1,
+    ]
+    s64_cases = [
+        0,
+        1,
+        -1,
+        -62,
+        (1 << 30) - 1,
+        -((1 << 30) - 1),
+        1 << 30,
+        -(1 << 30),
+        (1 << 31) - 1,
+        -(1 << 31),
+        9876543210,
+        -9876543210,
+        (1 << 60) - 1,
+        -((1 << 60) - 1),
+        1 << 60,
+        -(1 << 60),
+        (1 << 63) - 1,
+        -(1 << 63),
+    ]
+    str_cases = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "1234567",
+        "12345678",
+        "x" * 15,
+        "x" * 16,
+        "x" * 31,
+        "x" * 32,
+        "x" * 33,
+        "x" * 64,
+        "x" * 65,
+        "x" * 5000,
+        "café",
+        "日本語",
+        "🚀🔥",
+    ]
+
+    for idx, (u64_v, s64_v) in enumerate(zip(u64_cases, s64_cases, strict=False)):
+        s = str_cases[idx % len(str_cases)]
+        msg = boundary_msg(
+            b1=(idx % 2 == 0),
+            b2=(idx % 3 == 0),
+            b4=(idx % 2 == 1),
+            u32=u64_v & 0xFFFFFFFF,
+            u64=u64_v,
+            s32=max(-(1 << 31), min((1 << 31) - 1, s64_v)),
+            s64=s64_v,
+            f32=u64_v & 0xFFFFFFFF,
+            sf32=max(-(1 << 31), min((1 << 31) - 1, s64_v)),
+            f64=u64_v,
+            sf64=s64_v,
+            text=s,
+            texts=["", "a", "tier1", "café", "x" * 70, "🚀"],
+            u32s=[0, 1, (1 << 30) - 1, 1 << 30, 3232235520, (1 << 32) - 1],
+        )
+        wire = omnibuf.marshal(msg)
+        # Deterministic and self-describing paths must match identical payload decoding.
+        wire_det = omnibuf.marshal(msg, deterministic=True)
+        assert wire == wire_det
+        dec: Any = omnibuf.unmarshal(wire, boundary_msg)
+        assert dec == msg
+
+    # Range errors and lone surrogates must still raise OmniBufEncodeError on fast path.
+    for bad in [
+        boundary_msg(u32=-1),
+        boundary_msg(u32=1 << 32),
+        boundary_msg(u64=-1),
+        boundary_msg(u64=1 << 64),
+        boundary_msg(s32=1 << 31),
+        boundary_msg(s32=-(1 << 31) - 1),
+        boundary_msg(s64=1 << 63),
+        boundary_msg(s64=-(1 << 63) - 1),
+        boundary_msg(f32=-1),
+        boundary_msg(f32=1 << 32),
+        boundary_msg(sf32=1 << 31),
+        boundary_msg(f64=-1),
+        boundary_msg(f64=1 << 64),
+        boundary_msg(sf64=1 << 63),
+        boundary_msg(text="\ud800"),
+        boundary_msg(texts=["ok", "\ud800"]),
+        boundary_msg(u32s=[1, -1]),
+        boundary_msg(u32s=[1, 1 << 32]),
+    ]:
+        with pytest.raises(OmniBufEncodeError):
+            omnibuf.marshal(bad)
+
+    # 9-byte tag (> 33_554_431) falls back cleanly and roundtrips.
+    huge_tag_msg: Any = omnibuf_message(
+        make_dataclass(
+            "HugeTagMsg",
+            [
+                ("flag", bool, omnibuf_field(40_000_000, default=False, omitempty=False)),
+                ("val", int, omnibuf_field(40_000_001, default=0, wire="uint64", omitempty=False)),
+            ],
+            slots=True,
+        )
+    )
+    hm = huge_tag_msg(flag=True, val=9876543210)
+    assert omnibuf.unmarshal(omnibuf.marshal(hm), huge_tag_msg) == hm
