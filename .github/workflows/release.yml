@@ -99,27 +99,34 @@ jobs:
           path: dist
 
   macos:
-    name: Wheels (macOS universal2)
+    name: Wheels (macOS ${{ matrix.target }})
     needs: verify
-    timeout-minutes: 35
-    runs-on: macos-latest
+    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - name: Setup mise for Zig cross-compilation
+        uses: jdx/mise-action@v5
         with:
-          python-version: |
-            3.11
-            3.12
-            3.13
-            3.14
-      - name: Build macOS universal2 wheels
+          install: false
+          cache: false
+      - name: Install Zig
+        run: mise use -g zig@0.17.1
+      - name: Build macOS wheels via maturin --zig
         uses: PyO3/maturin-action@v1
         with:
-          target: universal2-apple-darwin
-          args: --release --out dist --find-interpreter
+          target: ${{ matrix.target }}
+          manylinux: off
+          args: --release --out dist --zig -i python3.11 python3.12 python3.13 python3.14
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-universal2
+          name: wheels-macos-${{ matrix.target }}
           path: dist
 
   windows:
