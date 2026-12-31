@@ -22,9 +22,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "omnibuf"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89f65df95db92f3cd68824378acac6da32b6c3a80803f69d3060c95f93dfc020"
+checksum = "785d9c746b070d29bd1079d5744d819a05f9f1fe64e040cf23fd45a928ac6c59"
 dependencies = [
  "itoa",
  "ryu",
