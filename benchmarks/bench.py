@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
 import platform
 import subprocess
@@ -13,6 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import capnp
+import fastavro
+import flatbuffers
+import flatbuffers.encode as fb_encode
+import flatbuffers.number_types as fb_num
+import flatbuffers.table as fb_table
 import msgpack
 import msgspec
 
@@ -43,6 +50,79 @@ _PREFIXES: list[int] = [
 ]
 
 _TAGS: list[str] = ["tier1", "ebgp", "eu-central", "ixp-de-cix"]
+
+_PEER_CAPNP_PATH: Path = Path(__file__).resolve().parent / "peer.capnp"
+_PEER_CAPNP: Any = capnp.load(str(_PEER_CAPNP_PATH))
+
+_AVRO_SCHEMA: Any = fastavro.parse_schema(
+    {
+        "type": "record",
+        "name": "PeerUpdate",
+        "namespace": "omnibuf.bench.v1",
+        "fields": [
+            {"name": "asn", "type": "int"},
+            {"name": "router_id", "type": "string"},
+            {"name": "active", "type": "boolean"},
+            {"name": "uptime_sec", "type": "long"},
+            {"name": "rssi_dbm", "type": "int"},
+            {"name": "cpu_load", "type": "double"},
+            {"name": "tags", "type": {"type": "array", "items": "string"}},
+            {"name": "prefixes", "type": {"type": "array", "items": "int"}},
+            {
+                "name": "location",
+                "type": {
+                    "type": "record",
+                    "name": "Location",
+                    "fields": [
+                        {"name": "region", "type": "string"},
+                        {"name": "datacenter", "type": "string"},
+                        {"name": "city", "type": "string"},
+                        {"name": "rack", "type": "int"},
+                        {"name": "latitude", "type": "float"},
+                        {"name": "longitude", "type": "float"},
+                    ],
+                },
+            },
+            {
+                "name": "neighbors",
+                "type": {
+                    "type": "array",
+                    "items": {
+                        "type": "record",
+                        "name": "Neighbor",
+                        "fields": [
+                            {"name": "peer_asn", "type": "int"},
+                            {"name": "router", "type": "string"},
+                            {"name": "latency_us", "type": "int"},
+                            {"name": "established", "type": "boolean"},
+                        ],
+                    },
+                },
+            },
+            {"name": "sequence", "type": "long"},
+        ],
+    }
+)
+
+_AVRO_CITY_READER_SCHEMA: Any = fastavro.parse_schema(
+    {
+        "type": "record",
+        "name": "PeerUpdate",
+        "namespace": "omnibuf.bench.v1",
+        "fields": [
+            {
+                "name": "location",
+                "type": {
+                    "type": "record",
+                    "name": "Location",
+                    "fields": [
+                        {"name": "city", "type": "string"},
+                    ],
+                },
+            },
+        ],
+    }
+)
 
 
 # ============================================================================
@@ -262,6 +342,307 @@ def build_sample_dict(*, neighbor_repeats: int = 1) -> dict[str, Any]:
     }
 
 
+def _u32_to_i32(value: int) -> int:
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+def build_sample_avro_dict(*, neighbor_repeats: int = 1) -> dict[str, Any]:
+    """Builds an Avro-compatible PeerUpdate dict (signed 32-bit int prefixes)."""
+    rec = build_sample_dict(neighbor_repeats=neighbor_repeats)
+    rec["prefixes"] = [_u32_to_i32(p) for p in _PREFIXES]
+    return rec
+
+
+def encode_flatbuffers(builder: Any, p: MsgspecPeerUpdate) -> bytes:
+    """Encodes PeerUpdate matching omnibuf-go's canonical FlatBuffers table layout."""
+    builder.Clear()
+
+    loc = p.location
+    loc_off = 0
+    if loc is not None:
+        reg_off = builder.CreateString(loc.region)
+        dc_off = builder.CreateString(loc.datacenter)
+        city_off = builder.CreateString(loc.city)
+        builder.StartObject(6)
+        builder.PrependUOffsetTRelativeSlot(0, reg_off, 0)
+        builder.PrependUOffsetTRelativeSlot(1, dc_off, 0)
+        builder.PrependUOffsetTRelativeSlot(2, city_off, 0)
+        builder.PrependUint32Slot(3, loc.rack, 0)
+        builder.PrependFloat32Slot(4, loc.latitude, 0.0)
+        builder.PrependFloat32Slot(5, loc.longitude, 0.0)
+        loc_off = builder.EndObject()
+
+    neigh_offs: list[int] = []
+    for nb in reversed(p.neighbors):
+        rtr_off = builder.CreateString(nb.router)
+        builder.StartObject(4)
+        builder.PrependUint32Slot(0, nb.peer_asn, 0)
+        builder.PrependUOffsetTRelativeSlot(1, rtr_off, 0)
+        builder.PrependUint32Slot(2, nb.latency_us, 0)
+        builder.PrependBoolSlot(3, nb.established, False)
+        neigh_offs.append(builder.EndObject())
+    builder.StartVector(4, len(neigh_offs), 4)
+    for off in neigh_offs:
+        builder.PrependUOffsetTRelative(off)
+    neighbors_vec_off = builder.EndVector()
+
+    tag_offs = [builder.CreateString(tag) for tag in reversed(p.tags)]
+    builder.StartVector(4, len(tag_offs), 4)
+    for off in tag_offs:
+        builder.PrependUOffsetTRelative(off)
+    tags_vec_off = builder.EndVector()
+
+    builder.StartVector(4, len(p.prefixes), 4)
+    for prefix in reversed(p.prefixes):
+        builder.PrependUint32(prefix)
+    prefixes_vec_off = builder.EndVector()
+
+    router_id_off = builder.CreateString(p.router_id)
+    builder.StartObject(11)
+    builder.PrependUint32Slot(0, p.asn, 0)
+    builder.PrependUOffsetTRelativeSlot(1, router_id_off, 0)
+    builder.PrependBoolSlot(2, p.active, False)
+    builder.PrependUint64Slot(3, p.uptime_sec, 0)
+    builder.PrependInt32Slot(4, p.rssi_dbm, 0)
+    builder.PrependFloat64Slot(5, p.cpu_load, 0.0)
+    builder.PrependUOffsetTRelativeSlot(6, tags_vec_off, 0)
+    builder.PrependUOffsetTRelativeSlot(7, prefixes_vec_off, 0)
+    builder.PrependUOffsetTRelativeSlot(8, loc_off, 0)
+    builder.PrependUOffsetTRelativeSlot(9, neighbors_vec_off, 0)
+    builder.PrependUint64Slot(10, p.sequence, 0)
+    root = builder.EndObject()
+
+    builder.Finish(root)
+    return bytes(builder.Output())
+
+
+def decode_flatbuffers(buf: bytes) -> MsgspecPeerUpdate:
+    """Materializes every field of a FlatBuffers PeerUpdate packet into a typed struct."""
+    root_off = fb_encode.Get(fb_num.UOffsetTFlags.packer_type, buf, 0)
+    tab = fb_table.Table(buf, root_off)
+    pos = tab.Pos
+
+    o = tab.Offset(4)
+    asn = int(tab.Get(fb_num.Uint32Flags, o + pos)) if o != 0 else 0
+
+    o = tab.Offset(6)
+    router_id = bytes(tab.String(o + pos)).decode("utf-8") if o != 0 else ""
+
+    o = tab.Offset(8)
+    active = bool(tab.Get(fb_num.BoolFlags, o + pos)) if o != 0 else False
+
+    o = tab.Offset(10)
+    uptime_sec = int(tab.Get(fb_num.Uint64Flags, o + pos)) if o != 0 else 0
+
+    o = tab.Offset(12)
+    rssi_dbm = int(tab.Get(fb_num.Int32Flags, o + pos)) if o != 0 else 0
+
+    o = tab.Offset(14)
+    cpu_load = float(tab.Get(fb_num.Float64Flags, o + pos)) if o != 0 else 0.0
+
+    tags: list[str] = []
+    o = tab.Offset(16)
+    if o != 0:
+        vec_len = tab.VectorLen(o)
+        vec_start = tab.Vector(o)
+        tags = [bytes(tab.String(vec_start + i * 4)).decode("utf-8") for i in range(vec_len)]
+
+    prefixes: list[int] = []
+    o = tab.Offset(18)
+    if o != 0:
+        vec_len = tab.VectorLen(o)
+        vec_start = tab.Vector(o)
+        prefixes = [int(tab.Get(fb_num.Uint32Flags, vec_start + i * 4)) for i in range(vec_len)]
+
+    location: MsgspecLocation | None = None
+    o = tab.Offset(20)
+    if o != 0:
+        loc_tab = fb_table.Table(buf, tab.Indirect(o + pos))
+        loc_pos = loc_tab.Pos
+        lo = loc_tab.Offset(4)
+        region = bytes(loc_tab.String(lo + loc_pos)).decode("utf-8") if lo != 0 else ""
+        lo = loc_tab.Offset(6)
+        datacenter = bytes(loc_tab.String(lo + loc_pos)).decode("utf-8") if lo != 0 else ""
+        lo = loc_tab.Offset(8)
+        city = bytes(loc_tab.String(lo + loc_pos)).decode("utf-8") if lo != 0 else ""
+        lo = loc_tab.Offset(10)
+        rack = int(loc_tab.Get(fb_num.Uint32Flags, lo + loc_pos)) if lo != 0 else 0
+        lo = loc_tab.Offset(12)
+        latitude = float(loc_tab.Get(fb_num.Float32Flags, lo + loc_pos)) if lo != 0 else 0.0
+        lo = loc_tab.Offset(14)
+        longitude = float(loc_tab.Get(fb_num.Float32Flags, lo + loc_pos)) if lo != 0 else 0.0
+        location = MsgspecLocation(
+            region=region,
+            datacenter=datacenter,
+            city=city,
+            rack=rack,
+            latitude=latitude,
+            longitude=longitude,
+        )
+
+    neighbors: list[MsgspecNeighbor] = []
+    o = tab.Offset(22)
+    if o != 0:
+        vec_len = tab.VectorLen(o)
+        vec_start = tab.Vector(o)
+        for i in range(vec_len):
+            nb_tab = fb_table.Table(buf, tab.Indirect(vec_start + i * 4))
+            nb_pos = nb_tab.Pos
+            no = nb_tab.Offset(4)
+            peer_asn = int(nb_tab.Get(fb_num.Uint32Flags, no + nb_pos)) if no != 0 else 0
+            no = nb_tab.Offset(6)
+            router = bytes(nb_tab.String(no + nb_pos)).decode("utf-8") if no != 0 else ""
+            no = nb_tab.Offset(8)
+            latency_us = int(nb_tab.Get(fb_num.Uint32Flags, no + nb_pos)) if no != 0 else 0
+            no = nb_tab.Offset(10)
+            established = bool(nb_tab.Get(fb_num.BoolFlags, no + nb_pos)) if no != 0 else False
+            neighbors.append(MsgspecNeighbor(peer_asn, router, latency_us, established))
+
+    o = tab.Offset(24)
+    sequence = int(tab.Get(fb_num.Uint64Flags, o + pos)) if o != 0 else 0
+
+    return MsgspecPeerUpdate(
+        asn=asn,
+        router_id=router_id,
+        active=active,
+        uptime_sec=uptime_sec,
+        rssi_dbm=rssi_dbm,
+        cpu_load=cpu_load,
+        tags=tags,
+        prefixes=prefixes,
+        location=location,
+        neighbors=neighbors,
+        sequence=sequence,
+    )
+
+
+def lookup_flatbuffers_city(buf: bytes) -> str:
+    """Reads location.city via direct zero-copy FlatBuffers vtable offset indirection."""
+    root_off = fb_encode.Get(fb_num.UOffsetTFlags.packer_type, buf, 0)
+    tab = fb_table.Table(buf, root_off)
+    o = tab.Offset(20)  # slot 8 (location): 4 + 8*2 = 20
+    if o == 0:
+        return ""
+    loc_tab = fb_table.Table(buf, tab.Indirect(o + tab.Pos))
+    lo = loc_tab.Offset(8)  # slot 2 (city): 4 + 2*2 = 8
+    if lo == 0:
+        return ""
+    city_bytes: bytes = loc_tab.String(lo + loc_tab.Pos)
+    return city_bytes.decode("utf-8")
+
+
+def encode_capnp(p: MsgspecPeerUpdate) -> bytes:
+    """Encodes PeerUpdate into Cap'n Proto binary format using benchmarks/peer.capnp."""
+    msg = _PEER_CAPNP.PeerUpdate.new_message()
+    msg.asn = p.asn
+    msg.routerId = p.router_id
+    msg.active = p.active
+    msg.uptimeSec = p.uptime_sec
+    msg.rssiDbm = p.rssi_dbm
+    msg.cpuLoad = p.cpu_load
+    msg.tags = p.tags
+    msg.prefixes = p.prefixes
+    loc_src = p.location
+    if loc_src is not None:
+        loc = msg.init("location")
+        loc.region = loc_src.region
+        loc.datacenter = loc_src.datacenter
+        loc.city = loc_src.city
+        loc.rack = loc_src.rack
+        loc.latitude = loc_src.latitude
+        loc.longitude = loc_src.longitude
+    nbs = msg.init("neighbors", len(p.neighbors))
+    for i, nb_src in enumerate(p.neighbors):
+        nb = nbs[i]
+        nb.peerAsn = nb_src.peer_asn
+        nb.router = nb_src.router
+        nb.latencyUs = nb_src.latency_us
+        nb.established = nb_src.established
+    msg.sequence = p.sequence
+    out: bytes = msg.to_bytes()
+    return out
+
+
+def decode_and_consume_capnp(buf: bytes) -> int:
+    """Materializes and reads every field from a Cap'n Proto PeerUpdate into the int sink."""
+    with _PEER_CAPNP.PeerUpdate.from_bytes(buf) as m:
+        acc = (
+            int(m.asn)
+            + len(m.routerId)
+            + (1 if m.active else 0)
+            + int(m.uptimeSec)
+            + int(m.rssiDbm)
+            + int(m.cpuLoad * 1000.0)
+            + int(m.sequence)
+        )
+        for tag in m.tags:
+            acc += len(tag)
+        for prefix in m.prefixes:
+            acc += int(prefix)
+        loc = m.location
+        acc += (
+            len(loc.region)
+            + len(loc.datacenter)
+            + len(loc.city)
+            + int(loc.rack)
+            + int(loc.latitude * 1000.0)
+            + int(loc.longitude * 1000.0)
+        )
+        for nb in m.neighbors:
+            acc += (
+                int(nb.peerAsn) + len(nb.router) + int(nb.latencyUs) + (1 if nb.established else 0)
+            )
+        return acc
+
+
+def encode_avro(record: dict[str, Any]) -> bytes:
+    """Encodes a PeerUpdate dict into raw Avro binary via fastavro."""
+    buf = io.BytesIO()
+    fastavro.schemaless_writer(buf, _AVRO_SCHEMA, record)
+    return buf.getvalue()
+
+
+def decode_avro_dict(buf: bytes, reader_schema: Any = None) -> dict[str, Any]:
+    """Decodes raw Avro binary into a dict using fastavro."""
+    rec: Any = fastavro.schemaless_reader(io.BytesIO(buf), _AVRO_SCHEMA, reader_schema)
+    return rec  # type: ignore[no-any-return]
+
+
+def consume_avro_peer_update(m: dict[str, Any]) -> int:
+    """Reads every field from a decoded Avro dict, restoring unsigned 32-bit prefix bits."""
+    acc = (
+        int(m["asn"])
+        + len(m["router_id"])
+        + (1 if m["active"] else 0)
+        + int(m["uptime_sec"])
+        + int(m["rssi_dbm"])
+        + int(m["cpu_load"] * 1000.0)
+        + int(m["sequence"])
+    )
+    for tag in m["tags"]:
+        acc += len(tag)
+    for prefix in m["prefixes"]:
+        acc += int(prefix) & 0xFFFFFFFF
+    loc = m.get("location")
+    if loc is not None:
+        acc += (
+            len(loc["region"])
+            + len(loc["datacenter"])
+            + len(loc["city"])
+            + int(loc["rack"])
+            + int(loc["latitude"] * 1000.0)
+            + int(loc["longitude"] * 1000.0)
+        )
+    for nb in m["neighbors"]:
+        acc += (
+            int(nb["peer_asn"])
+            + len(nb["router"])
+            + int(nb["latency_us"])
+            + (1 if nb["established"] else 0)
+        )
+    return acc
+
+
 def consume_typed_peer_update(m: Any) -> int:
     """Reads every scalar, string, array element, and submessage field into an int sink."""
     acc = (
@@ -466,15 +847,20 @@ def main() -> None:
     sample_upb = build_sample_upb()
     sample_msgspec = build_sample_msgspec()
     sample_dict = build_sample_dict()
+    sample_avro_dict = build_sample_avro_dict()
 
     msgspec_enc = msgspec.msgpack.Encoder()
     msgspec_dec = msgspec.msgpack.Decoder(MsgspecPeerUpdate)
     msgpack_packer = msgpack.Packer(use_bin_type=True)
+    fb_builder = flatbuffers.Builder(1024)
 
     omnibuf_bytes = peer_omnibuf_pb.marshal_peer_update(sample_gen)
     omnibuf_dc_bytes = omnibuf.marshal_dataclass(sample_dc)
     pbpy_bytes = sample_pbpy.to_binary()
     upb_bytes: bytes = sample_upb.SerializeToString()
+    fb_bytes = encode_flatbuffers(fb_builder, sample_msgspec)
+    capnp_bytes = encode_capnp(sample_msgspec)
+    avro_bytes = encode_avro(sample_avro_dict)
     msgspec_bytes = msgspec_enc.encode(sample_msgspec)
     msgpack_bytes: bytes = msgpack_packer.pack(sample_dict)
     json_bytes = json.dumps(sample_dict).encode("utf-8")
@@ -485,6 +871,9 @@ def main() -> None:
     )
     assert len(pbpy_bytes) == 341, f"expected 341B protobuf-py wire size, got {len(pbpy_bytes)}"
     assert len(upb_bytes) == 341, f"expected 341B upb wire size, got {len(upb_bytes)}"
+    assert len(fb_bytes) == 600, f"expected 600B FlatBuffers wire size, got {len(fb_bytes)}"
+    assert len(capnp_bytes) == 560, f"expected 560B Cap'n Proto wire size, got {len(capnp_bytes)}"
+    assert len(avro_bytes) == 309, f"expected 309B Avro raw binary wire size, got {len(avro_bytes)}"
 
     cpu_model = detect_cpu_model()
     py_runtime = f"Python {platform.python_version()}"
@@ -533,6 +922,27 @@ def main() -> None:
             sample_ms=sample_ms,
         ),
         run_bench(
+            "FlatBuffers",
+            lambda: encode_flatbuffers(fb_builder, sample_msgspec),
+            wire_bytes=len(fb_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Cap'n Proto",
+            lambda: encode_capnp(sample_msgspec),
+            wire_bytes=len(capnp_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Avro (Raw Binary)",
+            lambda: encode_avro(sample_avro_dict),
+            wire_bytes=len(avro_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
             "msgspec",
             lambda: msgspec_enc.encode(sample_msgspec),
             wire_bytes=len(msgspec_bytes),
@@ -571,6 +981,15 @@ def main() -> None:
     def decode_upb() -> int:
         return consume_typed_peer_update(_PEER_PB2.PeerUpdate.FromString(upb_bytes))
 
+    def decode_fb() -> int:
+        return consume_typed_peer_update(decode_flatbuffers(fb_bytes))
+
+    def decode_capnp_fn() -> int:
+        return decode_and_consume_capnp(capnp_bytes)
+
+    def decode_avro() -> int:
+        return consume_avro_peer_update(decode_avro_dict(avro_bytes))
+
     def decode_msgspec() -> int:
         return consume_typed_peer_update(msgspec_dec.decode(msgspec_bytes))
 
@@ -585,9 +1004,17 @@ def main() -> None:
     assert decode_omnibuf_dc() == expected_checksum
     assert decode_pbpy() == expected_checksum
     assert decode_upb() == expected_checksum
+    assert decode_fb() == expected_checksum
+    assert decode_capnp_fn() == expected_checksum
+    assert decode_avro() == expected_checksum
     assert decode_msgspec() == expected_checksum
     assert decode_msgpack() == expected_checksum
     assert decode_json() == expected_checksum
+
+    fb_verify = decode_flatbuffers(fb_bytes)
+    assert fb_verify.tags == _TAGS
+    assert fb_verify.prefixes == _PREFIXES
+    assert [nb.router for nb in fb_verify.neighbors] == [spec[1] for spec in _NEIGHBOR_SPECS]
 
     decode_results = [
         run_bench(
@@ -614,6 +1041,24 @@ def main() -> None:
         run_bench(
             "google.protobuf (upb)",
             decode_upb,
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "FlatBuffers",
+            decode_fb,
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Cap'n Proto",
+            decode_capnp_fn,
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Avro (Raw Binary)",
+            decode_avro,
             warmup_ms=warmup_ms,
             sample_ms=sample_ms,
         ),
@@ -654,6 +1099,19 @@ def main() -> None:
         res: str = m.location.city
         return res
 
+    def lookup_fb() -> str:
+        return lookup_flatbuffers_city(fb_bytes)
+
+    def lookup_capnp() -> str:
+        with _PEER_CAPNP.PeerUpdate.from_bytes(capnp_bytes) as m:
+            res: str = m.location.city
+            return res
+
+    def lookup_avro() -> str:
+        m = decode_avro_dict(avro_bytes, _AVRO_CITY_READER_SCHEMA)
+        res: str = m["location"]["city"]
+        return res
+
     def lookup_msgspec() -> str:
         m = msgspec_dec.decode(msgspec_bytes)
         loc = m.location
@@ -672,6 +1130,9 @@ def main() -> None:
     assert lookup_omnibuf() == "Frankfurt"
     assert lookup_pbpy() == "Frankfurt"
     assert lookup_upb() == "Frankfurt"
+    assert lookup_fb() == "Frankfurt"
+    assert lookup_capnp() == "Frankfurt"
+    assert lookup_avro() == "Frankfurt"
     assert lookup_msgspec() == "Frankfurt"
     assert lookup_msgpack() == "Frankfurt"
     assert lookup_json() == "Frankfurt"
@@ -687,6 +1148,9 @@ def main() -> None:
         ),
         run_bench("protobuf-py", lookup_pbpy, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("google.protobuf (upb)", lookup_upb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("FlatBuffers", lookup_fb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Cap'n Proto", lookup_capnp, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Avro (Raw Binary)", lookup_avro, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgspec", lookup_msgspec, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgpack", lookup_msgpack, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("json (stdlib)", lookup_json, warmup_ms=warmup_ms, sample_ms=sample_ms),
@@ -714,6 +1178,27 @@ def main() -> None:
         res: bytes = m.SerializeToString()
         return res
 
+    def mutate_fb() -> bytes:
+        m = decode_flatbuffers(fb_bytes)
+        if m.location is not None and m.location.city == "Frankfurt":
+            m.sequence = m.sequence + 1
+        return encode_flatbuffers(fb_builder, m)
+
+    def mutate_capnp() -> bytes:
+        with _PEER_CAPNP.PeerUpdate.from_bytes(capnp_bytes) as reader:
+            if reader.location.city == "Frankfurt":
+                builder = reader.as_builder()
+                builder.sequence = builder.sequence + 1
+                res: bytes = builder.to_bytes()
+                return res
+            return capnp_bytes
+
+    def mutate_avro() -> bytes:
+        m = decode_avro_dict(avro_bytes)
+        if m["location"]["city"] == "Frankfurt":
+            m["sequence"] = m["sequence"] + 1
+        return encode_avro(m)
+
     def mutate_msgspec() -> bytes:
         m = msgspec_dec.decode(msgspec_bytes)
         if m.location is not None and m.location.city == "Frankfurt":
@@ -736,6 +1221,10 @@ def main() -> None:
     assert peer_omnibuf_pb.unmarshal_peer_update(mutate_omnibuf()).sequence == 9876543211
     assert peer_pb.PeerUpdate.from_binary(mutate_pbpy()).sequence == 9876543211
     assert _PEER_PB2.PeerUpdate.FromString(mutate_upb()).sequence == 9876543211
+    assert decode_flatbuffers(mutate_fb()).sequence == 9876543211
+    with _PEER_CAPNP.PeerUpdate.from_bytes(mutate_capnp()) as _capnp_mut_verify:
+        assert _capnp_mut_verify.sequence == 9876543211
+    assert decode_avro_dict(mutate_avro())["sequence"] == 9876543211
     assert msgspec_dec.decode(mutate_msgspec()).sequence == 9876543211
     assert msgpack.unpackb(mutate_msgpack(), raw=False)["sequence"] == 9876543211
     assert json.loads(mutate_json())["sequence"] == 9876543211
@@ -751,6 +1240,9 @@ def main() -> None:
         ),
         run_bench("protobuf-py", mutate_pbpy, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("google.protobuf (upb)", mutate_upb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("FlatBuffers", mutate_fb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Cap'n Proto", mutate_capnp, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Avro (Raw Binary)", mutate_avro, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgspec", mutate_msgspec, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgpack", mutate_msgpack, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("json (stdlib)", mutate_json, warmup_ms=warmup_ms, sample_ms=sample_ms),
@@ -788,16 +1280,28 @@ def main() -> None:
     large_dict["location"]["datacenter"] = large_dc_str
     large_dict["neighbors"][0]["router"] = large_rtr_str
 
+    large_avro_dict = build_sample_avro_dict()
+    large_avro_dict["location"]["datacenter"] = large_dc_str
+    large_avro_dict["neighbors"][0]["router"] = large_rtr_str
+
+    large_fb_builder = flatbuffers.Builder(65536)
+
     large_omnibuf_bytes = peer_omnibuf_pb.marshal_peer_update(large_gen)
     large_omnibuf_dc_bytes = omnibuf.marshal_dataclass(large_dc)
     large_pbpy_bytes = large_pbpy.to_binary()
     large_upb_bytes: bytes = large_upb.SerializeToString()
+    large_fb_bytes = encode_flatbuffers(large_fb_builder, large_msgspec)
+    large_capnp_bytes = encode_capnp(large_msgspec)
+    large_avro_bytes = encode_avro(large_avro_dict)
     large_msgspec_bytes = msgspec_enc.encode(large_msgspec)
     large_msgpack_bytes: bytes = msgpack_packer.pack(large_dict)
     large_json_bytes = json.dumps(large_dict).encode("utf-8")
 
     assert len(large_omnibuf_bytes) == len(large_omnibuf_dc_bytes)
     assert len(large_pbpy_bytes) == len(large_upb_bytes)
+    assert len(large_fb_bytes) > 38912
+    assert len(large_capnp_bytes) > 38912
+    assert len(large_avro_bytes) > 38912
 
     encode_nested_shift_results = [
         run_bench(
@@ -828,6 +1332,27 @@ def main() -> None:
             "google.protobuf (upb)",
             lambda: large_upb.SerializeToString(),
             wire_bytes=len(large_upb_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "FlatBuffers",
+            lambda: encode_flatbuffers(large_fb_builder, large_msgspec),
+            wire_bytes=len(large_fb_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Cap'n Proto",
+            lambda: encode_capnp(large_msgspec),
+            wire_bytes=len(large_capnp_bytes),
+            warmup_ms=warmup_ms,
+            sample_ms=sample_ms,
+        ),
+        run_bench(
+            "Avro (Raw Binary)",
+            lambda: encode_avro(large_avro_dict),
+            wire_bytes=len(large_avro_bytes),
             warmup_ms=warmup_ms,
             sample_ms=sample_ms,
         ),
@@ -864,10 +1389,15 @@ def main() -> None:
     routing_upb = build_sample_upb(neighbor_repeats=8)
     routing_msgspec = build_sample_msgspec(neighbor_repeats=8)
     routing_dict = build_sample_dict(neighbor_repeats=8)
+    routing_avro_dict = build_sample_avro_dict(neighbor_repeats=8)
+    grow_fb_builder = flatbuffers.Builder(32768)
 
     routing_omnibuf_bytes = peer_omnibuf_pb.marshal_peer_update(routing_gen)
     routing_pbpy_bytes = routing_pbpy.to_binary()
     routing_upb_bytes: bytes = routing_upb.SerializeToString()
+    routing_fb_bytes = encode_flatbuffers(grow_fb_builder, routing_msgspec)
+    routing_capnp_bytes = encode_capnp(routing_msgspec)
+    routing_avro_bytes = encode_avro(routing_avro_dict)
     routing_msgspec_bytes = msgspec_enc.encode(routing_msgspec)
     routing_msgpack_bytes: bytes = msgpack_packer.pack(routing_dict)
     routing_json_bytes = json.dumps(routing_dict).encode("utf-8")
@@ -892,6 +1422,27 @@ def main() -> None:
             m.location.datacenter = grown_dc
         res: bytes = m.SerializeToString()
         return res
+
+    def grow_fb() -> bytes:
+        m = decode_flatbuffers(routing_fb_bytes)
+        if m.location is not None and m.location.city == "Frankfurt":
+            m.location.datacenter = grown_dc
+        return encode_flatbuffers(grow_fb_builder, m)
+
+    def grow_capnp() -> bytes:
+        with _PEER_CAPNP.PeerUpdate.from_bytes(routing_capnp_bytes) as reader:
+            if reader.location.city == "Frankfurt":
+                builder = reader.as_builder()
+                builder.location.datacenter = grown_dc
+                res: bytes = builder.to_bytes()
+                return res
+            return routing_capnp_bytes
+
+    def grow_avro() -> bytes:
+        m = decode_avro_dict(routing_avro_bytes)
+        if m["location"]["city"] == "Frankfurt":
+            m["location"]["datacenter"] = grown_dc
+        return encode_avro(m)
 
     def grow_msgspec() -> bytes:
         m = msgspec_dec.decode(routing_msgspec_bytes)
@@ -919,6 +1470,16 @@ def main() -> None:
     assert len(grown_verify.neighbors) == 32
     assert grown_verify.sequence == 9876543210
     assert len(grow_pbpy()) == len(grow_upb())
+    grown_fb_verify = decode_flatbuffers(grow_fb())
+    assert grown_fb_verify.location is not None
+    assert grown_fb_verify.location.datacenter == grown_dc
+    assert len(grown_fb_verify.neighbors) == 32
+    with _PEER_CAPNP.PeerUpdate.from_bytes(grow_capnp()) as _capnp_grow_verify:
+        assert _capnp_grow_verify.location.datacenter == grown_dc
+        assert len(_capnp_grow_verify.neighbors) == 32
+    grown_avro_verify = decode_avro_dict(grow_avro())
+    assert grown_avro_verify["location"]["datacenter"] == grown_dc
+    assert len(grown_avro_verify["neighbors"]) == 32
     assert len(grow_msgspec()) == len(grow_msgpack())
     assert json.loads(grow_json())["location"]["datacenter"] == grown_dc
 
@@ -933,6 +1494,9 @@ def main() -> None:
         ),
         run_bench("protobuf-py", grow_pbpy, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("google.protobuf (upb)", grow_upb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("FlatBuffers", grow_fb, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Cap'n Proto", grow_capnp, warmup_ms=warmup_ms, sample_ms=sample_ms),
+        run_bench("Avro (Raw Binary)", grow_avro, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgspec", grow_msgspec, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("msgpack", grow_msgpack, warmup_ms=warmup_ms, sample_ms=sample_ms),
         run_bench("json (stdlib)", grow_json, warmup_ms=warmup_ms, sample_ms=sample_ms),

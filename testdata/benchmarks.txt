@@ -8,67 +8,85 @@ Methodology: Full decode reads all 11 fields; mutations check city and increment
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf (Generated) | 245 ns | 4,086,880 | 366 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 247 ns | 4,052,209 | 366 | 1.00x (baseline) |
-| protobuf-py | 1,238 ns | 807,480 | 341 | 5.06x slower |
-| google.protobuf (upb) | 599 ns | 1,669,978 | 341 | 2.45x slower |
-| msgspec | 823 ns | 1,215,673 | 634 | 3.36x slower |
-| msgpack | 2,184 ns | 457,888 | 634 | 8.93x slower |
-| json (stdlib) | 6,305 ns | 158,613 | 874 | 25.77x slower |
+| OmniBuf (Generated) | 188 ns | 5,314,728 | 366 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 190 ns | 5,252,298 | 366 | 1.00x (baseline) |
+| protobuf-py | 957 ns | 1,044,651 | 341 | 5.09x slower |
+| google.protobuf (upb) | 457 ns | 2,186,845 | 341 | 2.43x slower |
+| FlatBuffers | 67,546 ns | 14,805 | 600 | 358.99x slower |
+| Cap'n Proto | 5,896 ns | 169,603 | 560 | 31.34x slower |
+| Avro (Raw Binary) | 13,758 ns | 72,685 | 309 | 73.12x slower |
+| msgspec | 643 ns | 1,556,287 | 634 | 3.42x slower |
+| msgpack | 1,695 ns | 589,921 | 634 | 9.01x slower |
+| json (stdlib) | 4,845 ns | 206,409 | 874 | 25.75x slower |
 
 ### 2. Full Message Decode Speed
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 2,215 ns | 451,533 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 2,220 ns | 450,526 | 1.00x (baseline) |
-| protobuf-py | 4,197 ns | 238,285 | 1.89x slower |
-| google.protobuf (upb) | 5,771 ns | 173,293 | 2.61x slower |
-| msgspec | 2,767 ns | 361,451 | 1.25x slower |
-| msgpack | 5,072 ns | 197,145 | 2.29x slower |
-| json (stdlib) | 8,086 ns | 123,671 | 3.65x slower |
+| OmniBuf (Generated) | 1,769 ns | 565,308 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 1,766 ns | 566,348 | 1.00x (baseline) |
+| protobuf-py | 3,178 ns | 314,656 | 1.80x slower |
+| google.protobuf (upb) | 4,402 ns | 227,183 | 2.49x slower |
+| FlatBuffers | 45,769 ns | 21,849 | 25.87x slower |
+| Cap'n Proto | 14,380 ns | 69,540 | 8.13x slower |
+| Avro (Raw Binary) | 8,983 ns | 111,318 | 5.08x slower |
+| msgspec | 2,295 ns | 435,659 | 1.30x slower |
+| msgpack | 4,147 ns | 241,126 | 2.34x slower |
+| json (stdlib) | 6,083 ns | 164,393 | 3.44x slower |
 
 ### 3. Read a Single Nested Field
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 608 ns | 1,644,534 | 1.00x (baseline) |
-| protobuf-py | 2,870 ns | 348,484 | 4.72x slower |
-| google.protobuf (upb) | 1,278 ns | 782,226 | 2.10x slower |
-| msgspec | 1,534 ns | 652,030 | 2.52x slower |
-| msgpack | 3,579 ns | 279,446 | 5.88x slower |
-| json (stdlib) | 6,241 ns | 160,222 | 10.26x slower |
+| OmniBuf (Generated) | 468 ns | 2,136,499 | 1.00x (baseline) |
+| protobuf-py | 2,204 ns | 453,818 | 4.71x slower |
+| google.protobuf (upb) | 987 ns | 1,013,684 | 2.11x slower |
+| FlatBuffers | 2,724 ns | 367,051 | 5.82x slower |
+| Cap'n Proto | 1,636 ns | 611,135 | 3.50x slower |
+| Avro (Raw Binary) | 6,538 ns | 152,960 | 13.97x slower |
+| msgspec | 1,179 ns | 848,177 | 2.52x slower |
+| msgpack | 2,735 ns | 365,664 | 5.84x slower |
+| json (stdlib) | 4,832 ns | 206,949 | 10.32x slower |
 
 ### 4. Selective Single-Field Mutation
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 979 ns | 1,021,816 | 1.00x (baseline) |
-| protobuf-py | 4,304 ns | 232,332 | 4.40x slower |
-| google.protobuf (upb) | 2,055 ns | 486,531 | 2.10x slower |
-| msgspec | 2,406 ns | 415,637 | 2.46x slower |
-| msgpack | 5,840 ns | 171,243 | 5.97x slower |
-| json (stdlib) | 12,891 ns | 77,574 | 13.17x slower |
+| OmniBuf (Generated) | 755 ns | 1,325,141 | 1.00x (baseline) |
+| protobuf-py | 3,318 ns | 301,364 | 4.40x slower |
+| google.protobuf (upb) | 1,582 ns | 631,943 | 2.10x slower |
+| FlatBuffers | 114,381 ns | 8,743 | 151.57x slower |
+| Cap'n Proto | 2,844 ns | 351,592 | 3.77x slower |
+| Avro (Raw Binary) | 21,484 ns | 46,547 | 28.47x slower |
+| msgspec | 1,911 ns | 523,197 | 2.53x slower |
+| msgpack | 4,572 ns | 218,723 | 6.06x slower |
+| json (stdlib) | 9,975 ns | 100,247 | 13.22x slower |
 
 ### 5. Large Embedded Message Encode
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf (Generated) | 2,180 ns | 458,813 | 39256 | 1.00x (baseline) |
-| OmniBuf (@dataclass) | 2,181 ns | 458,417 | 39256 | 1.00x (baseline) |
-| protobuf-py | 4,309 ns | 232,081 | 39227 | 1.98x slower |
-| google.protobuf (upb) | 3,007 ns | 332,523 | 39227 | 1.38x slower |
-| msgspec | 2,298 ns | 435,252 | 39516 | 1.05x slower |
-| msgpack | 3,996 ns | 250,257 | 39516 | 1.83x slower |
-| json (stdlib) | 86,976 ns | 11,497 | 39752 | 39.91x slower |
+| OmniBuf (Generated) | 1,818 ns | 550,164 | 39256 | 1.00x (baseline) |
+| OmniBuf (@dataclass) | 1,879 ns | 532,306 | 39256 | 1.03x slower |
+| protobuf-py | 3,449 ns | 289,935 | 39227 | 1.90x slower |
+| google.protobuf (upb) | 2,401 ns | 416,495 | 39227 | 1.32x slower |
+| FlatBuffers | 74,358 ns | 13,448 | 39488 | 40.91x slower |
+| Cap'n Proto | 11,623 ns | 86,038 | 39472 | 6.39x slower |
+| Avro (Raw Binary) | 18,262 ns | 54,758 | 39191 | 10.05x slower |
+| msgspec | 1,936 ns | 516,483 | 39516 | 1.07x slower |
+| msgpack | 3,262 ns | 306,582 | 39516 | 1.79x slower |
+| json (stdlib) | 66,490 ns | 15,040 | 39752 | 36.58x slower |
 
 ### 6. Embedded Message Growth
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf (Generated) | 3,956 ns | 252,775 | 1.00x (baseline) |
-| protobuf-py | 17,796 ns | 56,193 | 4.50x slower |
-| google.protobuf (upb) | 6,177 ns | 161,886 | 1.56x slower |
-| msgspec | 9,339 ns | 107,080 | 2.36x slower |
-| msgpack | 24,566 ns | 40,707 | 6.21x slower |
-| json (stdlib) | 83,689 ns | 11,949 | 21.15x slower |
+| OmniBuf (Generated) | 3,052 ns | 327,668 | 1.00x (baseline) |
+| protobuf-py | 13,662 ns | 73,194 | 4.48x slower |
+| google.protobuf (upb) | 4,850 ns | 206,181 | 1.59x slower |
+| FlatBuffers | 409,168 ns | 2,444 | 134.07x slower |
+| Cap'n Proto | 6,871 ns | 145,532 | 2.25x slower |
+| Avro (Raw Binary) | 80,933 ns | 12,356 | 26.52x slower |
+| msgspec | 7,182 ns | 139,232 | 2.35x slower |
+| msgpack | 19,082 ns | 52,405 | 6.25x slower |
+| json (stdlib) | 65,252 ns | 15,325 | 21.38x slower |
