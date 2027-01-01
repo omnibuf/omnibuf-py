@@ -102,7 +102,7 @@ jobs:
     name: Wheels (macOS ${{ matrix.target }})
     needs: verify
     timeout-minutes: 25
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
